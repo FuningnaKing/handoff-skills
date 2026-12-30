@@ -1,0 +1,818 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  archiveDoneSlot,
+  checkHandoffFile,
+  createOrUpdateHandoff,
+  estimateTokens,
+  listHandoffSlots,
+  readHandoffContent,
+  redactSecrets,
+  resolveSlotForPickup,
+  verifyHandoffDrift,
+} from '../src/core.mjs';
+import {
+  inspectInstallations,
+  installSkills,
+  uninstallSkills,
+} from '../src/installer.mjs';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initGitRepo(dir) {
+  // Windows sandbox temp directories can be owned by the Administrators group.
+  // Trust only this test's fresh directory, only for this process and its children.
+  const index = Number(process.env.GIT_CONFIG_COUNT || 0);
+  process.env['GIT_CONFIG_KEY_' + index] = 'safe.directory';
+  process.env['GIT_CONFIG_VALUE_' + index] = fs.realpathSync(dir).split(path.sep).join('/');
+  process.env.GIT_CONFIG_COUNT = String(index + 1);
+  const git = (...args) =>
+    execFileSync('git', args, { cwd: dir, stdio: 'ignore', windowsHide: true });
+  git('init', '--template=');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test User');
+  fs.writeFileSync(path.join(dir, 'app.js'), 'export const v = 1;\n', 'utf8');
+  git('add', 'app.js');
+  git('commit', '-m', 'initial commit');
+}
+
+test('secret redaction: masks real keys/URIs/PEM while keeping placeholders intact', () => {
+  const sample = [
+    'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+    'GITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuv',
+    'GOOGLE_KEY=AIzaSyA1234567890abcdefghijklmnopqrstuv',
+    'AWS=AKIAIOSFODNN7EXAMPLE',
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    'DATABASE_URL=postgres://admin:SuperSecretPass99@db.internal:5432/prod',
+    'REDIS_URL=redis://:RedisSecretPass88@cache.internal:6379/0',
+    'CUSTOM_SECRET=my_live_secret_value_123',
+    'DB_PASSWORD="my secret pass with spaces"',
+    'DB_PASS="short alias spaced pass"',
+    "APP_PASSWORD='another spaced pass 42'",
+    'RAW_PASSWORD=unquoted spaced password 99 # trailing comment',
+    '- DB_PASSWORD=bullet_secret_value_77',
+    '- **API_KEY**: markdown_bold_secret_88',
+    '- `AUTH_TOKEN=inline_code_secret_99`',
+    '- password: "quoted markdown bullet pass"',
+    '- DB_PASSWORD: unquoted colon spaced pass 99',
+    '- **Password**: another colon spaced pass',
+    '- **Token**: keep under 1200 tokens',
+    'SAFE_PLACEHOLDER_KEY=<your-api-key>',
+    'SAFE_TEMPLATE_TOKEN=${MY_TOKEN}',
+    'tokensEstimate: 958',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA12345\n-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+
+  const res = redactSecrets(sample);
+  assert.ok(res.count >= 15, `Expected >= 15 redactions, got ${res.count}`);
+  assert.doesNotMatch(res.text, /sk-proj-abcdef/);
+  assert.doesNotMatch(res.text, /ghp_1234567890/);
+  assert.doesNotMatch(res.text, /AIzaSyA12345/);
+  assert.doesNotMatch(res.text, /AKIAIOSFODNN7EXAMPLE/);
+  assert.doesNotMatch(res.text, /SuperSecretPass99/);
+  assert.doesNotMatch(res.text, /RedisSecretPass88/);
+  assert.doesNotMatch(res.text, /my_live_secret_value_123/);
+  assert.doesNotMatch(res.text, /my secret pass with spaces/);
+  assert.doesNotMatch(res.text, /short alias spaced pass/);
+  assert.doesNotMatch(res.text, /another spaced pass 42/);
+  assert.doesNotMatch(res.text, /unquoted spaced password 99/);
+  assert.doesNotMatch(res.text, /bullet_secret_value_77/);
+  assert.doesNotMatch(res.text, /markdown_bold_secret_88/);
+  assert.doesNotMatch(res.text, /inline_code_secret_99/);
+  assert.doesNotMatch(res.text, /quoted markdown bullet pass/);
+  assert.doesNotMatch(res.text, /unquoted colon spaced pass 99/);
+  assert.doesNotMatch(res.text, /another colon spaced pass/);
+  assert.doesNotMatch(res.text, /MIIEpAIBAAKCAQEA12345/);
+  assert.match(res.text, /- \*\*Token\*\*: keep under 1200 tokens/);
+  assert.match(res.text, /SAFE_PLACEHOLDER_KEY=<your-api-key>/);
+  assert.match(res.text, /SAFE_TEMPLATE_TOKEN=\$\{MY_TOKEN\}/);
+  assert.match(res.text, /tokensEstimate: 958/);
+  assert.match(res.text, /# trailing comment/);
+
+  // Strict idempotency: running redactSecrets / check a second time MUST find 0 secrets (no false positive on URI_PASSWORD etc.)
+  const secondPass = redactSecrets(res.text);
+  assert.equal(
+    secondPass.count,
+    0,
+    `Second redaction pass must be strictly idempotent (got ${secondPass.count}: ${secondPass.types.join(', ')})`
+  );
+});
+
+test('multi-slot parallel isolation + history archiving + .git/info/exclude protection', () => {
+  const repo = makeTempDir('handoff-git-');
+  try {
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+
+    const slotA = createOrUpdateHandoff({
+      cwd: repo,
+      slot: 'auth-fix',
+      title: 'Fix OAuth refresh loop',
+      goal: '- Stop infinite refresh loop in auth middleware',
+      verified: '- Confirmed in app.js:1',
+      deadEnds: '- Tried disabling retry -> broke offline recovery',
+      nextSteps: '1. Add single-flight lock around refresh()',
+      errorLog: 'Error: ETIMEDOUT\n  at auth.js:42',
+      now: new Date('2026-12-30T10:00:00Z'),
+    });
+    assert.ok(fs.existsSync(slotA.mdPath));
+    assert.equal(slotA.excludedAdded, true);
+    assert.equal(slotA.markdown.includes('```'), false, 'Handoff body must avoid nested triple-backtick fences for clean copy boxes');
+
+    // Ensure .handoff is excluded via .git/info/exclude without creating .gitignore
+    assert.equal(fs.existsSync(path.join(repo, '.gitignore')), false);
+    const gitStatus = execFileSync('git', ['status', '--porcelain'], {
+      cwd: repo,
+      encoding: 'utf8',
+    });
+    assert.doesNotMatch(gitStatus, /\.handoff/);
+
+    // Second parallel AI creates a separate slot without clobbering auth-fix
+    const slotB = createOrUpdateHandoff({
+      cwd: repo,
+      slot: 'billing-ui',
+      title: 'Add invoice table',
+      goal: '- Render paginated invoice list',
+      verified: '- API returns ISO dates',
+      deadEnds: '- None yet.',
+      nextSteps: '1. Wire table sorting',
+      now: new Date('2026-12-30T10:05:00Z'),
+    });
+    assert.ok(fs.existsSync(slotA.mdPath));
+    assert.ok(fs.existsSync(slotB.mdPath));
+
+    const slots = listHandoffSlots(repo);
+    assert.equal(slots.length, 2);
+    assert.equal(slots[0].slot, 'billing-ui');
+    assert.equal(slots[1].slot, 'auth-fix');
+
+    // Ambiguous pickup when >1 slots and no selector
+    const amb = resolveSlotForPickup(repo, '');
+    assert.equal(amb.status, 'ambiguous');
+    assert.equal(amb.slots.length, 2);
+
+    // Select by numeric index or partial name
+    assert.equal(resolveSlotForPickup(repo, '2').slot.slot, 'auth-fix');
+    assert.equal(resolveSlotForPickup(repo, 'billing').slot.slot, 'billing-ui');
+
+    // Re-updating auth-fix archives previous version into history/
+    const slotA2 = createOrUpdateHandoff({
+      cwd: repo,
+      slot: 'auth-fix',
+      title: 'Fix OAuth refresh loop (round 2)',
+      goal: '- Lock added, tests pending',
+      verified: '- Confirmed in app.js:1',
+      deadEnds: '- Tried disabling retry',
+      nextSteps: '1. Run npm test',
+      now: new Date('2026-12-30T10:10:00Z'),
+    });
+    assert.ok(slotA2.archivedPath && fs.existsSync(slotA2.archivedPath));
+
+    // Archive completed slot cleanly
+    const done = archiveDoneSlot(repo, 'billing-ui');
+    assert.equal(done.ok, true);
+    assert.equal(fs.existsSync(slotB.mdPath), false);
+    assert.equal(listHandoffSlots(repo).length, 1);
+
+    // Single remaining slot auto-matches with empty selector
+    const single = resolveSlotForPickup(repo, '');
+    assert.equal(single.status, 'matched');
+    assert.equal(single.slot.slot, 'auth-fix');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('drift detection: CLEAN right after snap, DRIFTED after file edit or new dirty file', () => {
+  const repo = makeTempDir('handoff-drift-');
+  try {
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 10;\n', 'utf8');
+
+    createOrUpdateHandoff({
+      cwd: repo,
+      slot: 'perf-opt',
+      goal: '- Optimize parser',
+      deadEnds: '- Regex lookbehind slowed Node 18',
+      nextSteps: '1. Benchmark loop',
+    });
+
+    const clean = verifyHandoffDrift(repo, 'perf-opt');
+    assert.equal(clean.ok, true);
+    assert.equal(clean.status, 'CLEAN');
+    assert.equal(clean.drifted, false);
+
+    // Mutate tracked file + add an untracked file
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 999;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'extra.js'), 'console.log(1);\n', 'utf8');
+
+    const drifted = verifyHandoffDrift(repo, 'perf-opt');
+    assert.equal(drifted.ok, true);
+    assert.equal(drifted.status, 'DRIFTED');
+    assert.deepEqual(drifted.changedFiles, ['app.js']);
+    assert.deepEqual(drifted.newDirtyFiles, ['extra.js']);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('check audit: fails on unredacted secret, fixes in place with --fix, works in non-Git dirs', () => {
+  const dir = makeTempDir('handoff-nongit-');
+  try {
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'hello world\n', 'utf8');
+    const created = createOrUpdateHandoff({
+      cwd: dir,
+      slot: 'solo-task',
+      goal: '- Ship MVP',
+      verified: '- notes.txt present',
+      deadEnds: '- None yet.',
+      nextSteps: '1. Finish tests',
+    });
+
+    // Simulate an agent accidentally writing a raw key into the markdown file
+    fs.appendFileSync(created.mdPath, '\nDebug key: sk-proj-99999999999999999999999999\n', 'utf8');
+
+    const failCheck = checkHandoffFile(dir, 'solo-task', { fix: false });
+    assert.equal(failCheck.ok, false);
+    assert.equal(failCheck.secretsFound, 1);
+    assert.doesNotMatch(JSON.stringify(failCheck), /sk-proj-99999/);
+    assert.match(fs.readFileSync(created.mdPath, 'utf8'), /sk-proj-99999/);
+
+    const fixedCheck = checkHandoffFile(dir, 'solo-task', { fix: true, refreshMeta: true });
+    assert.equal(fixedCheck.ok, true);
+    assert.equal(fixedCheck.secretsFixed, 1);
+    assert.doesNotMatch(fs.readFileSync(created.mdPath, 'utf8'), /sk-proj-99999/);
+    assert.ok(estimateTokens(fixedCheck.content) > 20);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('regression: non-Git workspace newly added file triggers DRIFTED on verify', () => {
+  const dir = makeTempDir('handoff-nongit-drift-');
+  try {
+    fs.writeFileSync(path.join(dir, 'existing.js'), 'export const a = 1;\n', 'utf8');
+    createOrUpdateHandoff({
+      cwd: dir,
+      slot: 'nongit-slot',
+      goal: '- Track non-Git files',
+      deadEnds: '- None yet.',
+      nextSteps: '1. Add module',
+    });
+
+    const before = verifyHandoffDrift(dir, 'nongit-slot');
+    assert.equal(before.status, 'CLEAN');
+    assert.equal(before.drifted, false);
+
+    // Add a brand new file inside the non-Git project after handoff
+    fs.writeFileSync(path.join(dir, 'brand_new.js'), 'export const b = 2;\n', 'utf8');
+
+    const after = verifyHandoffDrift(dir, 'nongit-slot');
+    assert.equal(after.status, 'DRIFTED');
+    assert.equal(after.drifted, true);
+    assert.deepEqual(after.newDirtyFiles, ['brand_new.js']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('regression: non-Git workspace >20 files detects modification & deletion of older files', () => {
+  const dir = makeTempDir('handoff-nongit-many-');
+  try {
+    const baseTime = Date.now() - 100000;
+    for (let i = 1; i <= 28; i++) {
+      const f = path.join(dir, `file_${String(i).padStart(2, '0')}.txt`);
+      fs.writeFileSync(f, `content-${i}\n`, 'utf8');
+      const t = new Date(baseTime + i * 1000);
+      fs.utimesSync(f, t, t); // file_01 is oldest (rank #28, outside top 20!)
+    }
+
+    createOrUpdateHandoff({
+      cwd: dir,
+      slot: 'many-files',
+      goal: '- Track >20 non-Git files',
+      deadEnds: '- None yet.',
+      nextSteps: '1. Verify older files',
+    });
+
+    assert.equal(verifyHandoffDrift(dir, 'many-files').status, 'CLEAN');
+
+    // Modify the oldest file (#28) and delete the second-oldest file (#27)
+    fs.writeFileSync(path.join(dir, 'file_01.txt'), 'mutated-oldest\n', 'utf8');
+    fs.unlinkSync(path.join(dir, 'file_02.txt'));
+
+    const drift = verifyHandoffDrift(dir, 'many-files');
+    assert.equal(drift.status, 'DRIFTED');
+    assert.equal(drift.drifted, true);
+    assert.deepEqual(drift.changedFiles, ['file_01.txt']);
+    assert.deepEqual(drift.deletedFiles, ['file_02.txt']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('all three entry points refuse unsafe check --copy and sanitize explicit copies and reads', () => {
+  const dir = makeTempDir('handoff-sec-copy-');
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+  const log = path.join(dir, 'clipboard.txt');
+  try {
+    const created = createOrUpdateHandoff({
+      cwd: dir,
+      slot: 'sec-test',
+      goal: '- Security check\n  - **项目**: `D:\\工作区\\my app`\n  - `node --test "tests/**/*.mjs"`',
+      deadEnds: '- None yet.',
+      nextSteps: '1. Verify check refuses copy',
+    });
+    createOrUpdateHandoff({ cwd: dir, slot: 'other' }); // --plain must not swallow the selector.
+    for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+      const run = (...args) => spawnSync(process.execPath,
+        ['--require', hook, path.join(root, entry), ...args, '--dir', dir],
+        { encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: log } });
+      const unsafe = created.markdown + '\n- **Password:** `DummyValue9988`\n';
+      fs.writeFileSync(created.mdPath, unsafe);
+      fs.writeFileSync(log, 'untouched');
+      assert.equal(run('check', 'other', '--copy', 'false').status, 0);
+      assert.equal(fs.readFileSync(log, 'utf8'), 'untouched', entry);
+      const proc = run('check', 'sec-test', '--copy', '--json');
+      assert.equal(proc.status, 1, entry);
+      const parsed = JSON.parse(proc.stdout);
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.copied, false);
+      assert.equal(parsed.blockedCopy, true);
+      assert.equal(fs.readFileSync(log, 'utf8'), 'untouched');
+      const safe = unsafe.replace('DummyValue9988', '[REDACTED:SECRET]');
+      assert.equal(run('read', 'sec-test').stdout.replace(/\r\n/g, '\n'), safe);
+      assert.equal(JSON.parse(run('read', 'sec-test', '--json').stdout).content, safe);
+      assert.equal(run('copy', 'sec-test').status, 0);
+      assert.equal(fs.readFileSync(log, 'utf8'), safe);
+      const plain = JSON.parse(run('read', 'sec-test', '--plain', '--json').stdout).content;
+      assert.match(plain, /^slot: sec-test/m);
+      assert.match(plain, /^1 · Goal & Current State/m);
+      assert.match(plain, /Password: \[REDACTED:SECRET\]/);
+      assert.ok(plain.includes('项目: D:\\工作区\\my app'));
+      assert.ok(plain.includes('node --test "tests/**/*.mjs"'));
+      assert.doesNotMatch(plain, /<!--|-->/);
+      assert.doesNotMatch(plain.replace('tests/**/*.mjs', ''), /\*\*/);
+      assert.doesNotMatch(plain, /DummyValue9988|^---$|^[ \t]+|^#|`|&#x20;/m);
+      assert.equal(fs.readFileSync(log, 'utf8'), safe);
+      assert.equal(run('copy', '--plain', 'sec-test').status, 0);
+      assert.equal(fs.readFileSync(log, 'utf8'), plain);
+      assert.equal(fs.readFileSync(created.mdPath, 'utf8'), unsafe);
+      fs.appendFileSync(created.mdPath, 'LEAK=sk-proj-secretvaluemustneverbecopied12345\n');
+      assert.equal(run('check', 'sec-test', '--copy').status, 1);
+      assert.equal(run('check', 'sec-test', '--fix', '--copy').status, 0);
+      assert.equal(fs.readFileSync(log, 'utf8'), safe + 'LEAK=[REDACTED:API_KEY]\n');
+      assert.equal(fs.readFileSync(created.mdPath, 'utf8'), fs.readFileSync(log, 'utf8'));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('credential values can contain mixed quotes, escaped quotes and Markdown delimiters', () => {
+  for (const line of [
+    '- **Password:** DummyValue9988',
+    '- Password: `DummyValue9988`',
+    '- **Password**: `DummyValue9988`',
+    '- **Password:** `DummyValue9988`',
+    'DB_PASSWORD="dog\'s DummyValue9988"',
+    'DB_PASSWORD="some \\"quotes\\" DummyValue9988"',
+    "DB_PASS='double \"quotes\" DummyValue9988'",
+    'DB_PASS=one#DummyValue9988',
+    'Password:DummyValue9988',
+    '{"password": "dog\'s DummyValue9988", "pass":"DummyValue9988"}',
+    'DB_PASSWORD="unclosed DummyValue9988',
+    '- `TOKEN`: `DummyValue9988`',
+    'PASS=DummyValue9988 and sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+    'Note: DB_PASSWORD=DummyValue9988',
+    '- **Goal**: Password: DummyValue9988',
+    'DB_PASSWORD="DummyValue9988\\',
+  ]) {
+    const r = redactSecrets(line);
+    assert.doesNotMatch(r.text, /DummyValue9988/, line);
+    assert.equal(redactSecrets(r.text).count, 0, line);
+  }
+  const prose = '- **Token**: estimated at 1000 tokens\n- **Token**: keep under 1200 tokens';
+  assert.equal(redactSecrets(prose).text, prose);
+  const json = '{"password":"dog\'s DummyValue9988","pass":"DummyValue9988","version":2}';
+  assert.equal(JSON.parse(redactSecrets(json).text).version, 2);
+});
+
+function workspace(t) {
+  const cwd = makeTempDir('handoff-test-');
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  return cwd;
+}
+
+test('handoff saves a checked Markdown file without printing the body or writing the clipboard', (t) => {
+  const dir = workspace(t);
+  const cwd = path.join(dir, '交接 demo');
+  fs.mkdirSync(cwd);
+  const notePath = path.join(cwd, '.handoff', 'auth-fix.md');
+  const log = path.join(dir, 'clipboard.txt');
+  const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+  const script = fileURLToPath(new URL('../skills/handoff/scripts/handoff.mjs', import.meta.url));
+  const run = (...args) => execFileSync(process.execPath, ['--require', hook, script, ...args, '--dir', cwd], {
+    encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: log, CLIP_FAILURE: '0' },
+  });
+  const check = () => JSON.parse(run('check', 'auth-fix', '--fix', '--max-tokens', '1200', '--json'));
+  const saved = run('snap', 'auth-fix', '--title', '修复登录', '--agent', 'test');
+  assert.ok(saved.includes(notePath));
+  assert.doesNotMatch(saved, /修复登录|## 1\.|<!--/);
+  assert.match(check().warnings.join('\n'), /unfilled template/i);
+
+  const sections = ['- 检查登录状态', '- DB_PASSWORD=DummyValue9988', '- 未尝试其他方案', '1. 补登录测试'];
+  const template = fs.readFileSync(notePath, 'utf8');
+  fs.writeFileSync(notePath, template.replace(/<!--.*?-->/g, () => sections.shift()));
+  const result = check();
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.mdPath, notePath);
+  assert.equal(result.copied, false);
+  assert.doesNotMatch(JSON.stringify(result), /检查登录状态|DummyValue9988/);
+  const note = fs.readFileSync(result.mdPath, 'utf8');
+  assert.equal(result.tokensEstimate, estimateTokens(note));
+  assert.match(note, /检查登录状态/);
+  assert.match(note, /\[REDACTED:SECRET\]/);
+  assert.doesNotMatch(note, /DummyValue9988|<!--/);
+  assert.equal(verifyHandoffDrift(cwd, 'auth-fix').status, 'CLEAN');
+  assert.equal(fs.existsSync(log), false);
+});
+
+test('snap retains Markdown bullet arguments as section text instead of treating them as slot names', (t) => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+  for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+    const cwd = workspace(t);
+    const run = (...args) => execFileSync(process.execPath, ['--require', hook, path.join(root, entry), ...args], {
+      cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_FAILURE: '1' },
+    });
+    const saved = JSON.parse(run('snap', '--goal', '- **Goal**: `D:\\A\\app`\n- Second item',
+      '--verified', '- Verified fact', '--dead-ends', '- Rejected idea', '--next', '- Run tests',
+      '--slot', 'demo', '--json'));
+    assert.equal(saved.slot, 'demo', entry);
+    assert.equal(saved.copied, false);
+    assert.ok(saved.markdown.includes('- **Goal**: `D:\\A\\app`\n- Second item'), entry);
+    const plain = run('read', 'demo', '--plain');
+    for (const item of ['Goal: D:\\A\\app', 'Second item', 'Verified fact', 'Rejected idea', 'Run tests']) {
+      assert.ok(plain.includes('• ' + item), entry + ' ' + item);
+    }
+    const fallback = JSON.parse(run('snap', '--goal', '- 保留列表', '--copy', 'false', '--json'));
+    assert.equal(fallback.slot, 'default', entry);
+    assert.equal(fallback.copied, false, entry);
+    assert.match(fallback.markdown, /^- 保留列表$/m);
+  }
+});
+
+test('saving a slot repeatedly within one second keeps every prior version', (t) => {
+  const cwd = workspace(t);
+  const now = new Date('2026-12-30T10:10:00Z');
+  const save = goal => createOrUpdateHandoff({ cwd, slot: 'demo', now, goal });
+  const first = save('first');
+  const second = save('second');
+  const third = save('third');
+  assert.notEqual(second.archivedPath, third.archivedPath);
+  assert.equal(fs.readFileSync(second.archivedPath, 'utf8'), first.markdown);
+  assert.equal(fs.readFileSync(third.archivedPath, 'utf8'), second.markdown);
+  assert.equal(fs.readFileSync(first.mdPath, 'utf8'), third.markdown);
+});
+
+test('plain chat renders nested formatting and preserves literal code, paths and globs', (t) => {
+  const dir = workspace(t);
+  const file = path.join(dir, 'demo.md');
+  const input = [
+    '- **Single-file `.handoff/latest.md`**: Rejected',
+    '  - **语法 `x ** 2` 与 `src/**/*.mjs`**',
+    '  - `D:\\路径\\foo` and `**literal**`',
+    '- **`DB_PASS`**: `DummyValue9988`',
+  ].join('\r\n');
+  fs.writeFileSync(file, input);
+  assert.equal(readHandoffContent(file, true).text, [
+    '• Single-file .handoff/latest.md: Rejected',
+    '◦ 语法 x ** 2 与 src/**/*.mjs',
+    '◦ D:\\路径\\foo and **literal**',
+    '• DB_PASS: [REDACTED:SECRET]',
+  ].join('\n'));
+  assert.equal(fs.readFileSync(file, 'utf8'), input);
+});
+
+test('plain chat recovers one escaped handoff from a chat paste, leaving literal examples alone', (t) => {
+  const file = path.join(workspace(t), 'pasted.md');
+  const pasted = [
+    '\\---\\', 'slot: demo\\', 'title: "中文测试"\\', '\\---\\', '\\',
+    '\\# Handoff: 中文测试\\', '\\', '\\## 1. Goal & Current State\\',
+    '\\- \\*\\*Goal\\*\\*: \\`D:\\工作区\\app\\`\\',
+    '&#x20; \\- \\`skills/\\*/scripts/handoff.mjs\\`\\',
+    '&#x20; \\- \\`D:\\我的项目\\_internal\\*.js\\`\\',
+    '&#x20; \\- \\*\\*DB\\_PASS\\*\\*: \\`DummyValue9988\\`\\',
+    '1\\. Run \\`node test\\`\\', '2\\. Open \\`https\\://example.com\\`',
+  ].join('\r\n');
+  fs.writeFileSync(file, pasted);
+  assert.equal(readHandoffContent(file, true).text, [
+    'slot: demo', 'title: "中文测试"', '', 'Handoff: 中文测试', '',
+    '1 · Goal & Current State', '• Goal: D:\\工作区\\app',
+    '◦ skills/*/scripts/handoff.mjs', '◦ D:\\我的项目\\_internal\\*.js',
+    '◦ DB_PASS: [REDACTED:SECRET]',
+    '1 · Run node test', '2 · Open https://example.com',
+  ].join('\n'));
+  assert.equal(fs.readFileSync(file, 'utf8'), pasted);
+  const literal = 'Example: \\# and &#x20;\nD:\\git\\_private\\\nUNC \\\\host\\share';
+  fs.writeFileSync(file, literal);
+  assert.equal(readHandoffContent(file, true).text, literal);
+});
+
+test('clipboard failures return a nonzero exit code without losing the saved note', (t) => {
+  const dir = workspace(t);
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+  createOrUpdateHandoff({ cwd: dir, slot: 'demo' });
+  for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+    for (const args of [['copy', 'demo', '--plain'], ['check', 'demo', '--copy'], ['snap', 'demo', '--copy']]) {
+      const result = spawnSync(process.execPath, ['--require', hook, path.join(root, entry), ...args, '--json'],
+        { cwd: dir, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_FAILURE: '1' } });
+      assert.equal(result.status, 1, entry + ' ' + args.join(' '));
+      const json = JSON.parse(result.stdout);
+      assert.equal(args[0] === 'copy' ? json.ok : json.copied, false);
+      assert.ok(fs.existsSync(json.mdPath));
+    }
+  }
+});
+
+test('mixed credential labels work in Chinese text, nested markup and multiline fields', () => {
+  for (const line of [
+    '- **`DB_PASS`**: `DummyValue9988`',
+    '- **Password**：DummyValue9988',
+    '密码：DummyValue9988',
+    'API 密钥：DummyValue9988',
+    'api-key: DummyValue9988',
+    'Password: "first\nDummyValue9988"',
+  ]) {
+    const result = redactSecrets(line);
+    assert.doesNotMatch(result.text, /DummyValue9988/, line);
+    assert.equal(redactSecrets(result.text).count, 0, line);
+  }
+  const prose = 'Tokenizer: local\nTokenCount: 1234\ntoken_budget: 1200';
+  assert.equal(redactSecrets(prose).text, prose);
+});
+
+test('credential aliases with suffixes and standalone code labels keep their full value private', () => {
+  for (const line of [
+    'AUTH_TOKEN_V2=DummyValue9988',
+    'SECRET_KEY_BASE=DummyValue9988',
+    'github_api_key_1=DummyValue9988',
+    'API_KEY_TEST=DummyValue9988',
+    'RefreshTokenValue=DummyValue9988',
+    'API Key: DummyValue9988',
+    '数据库密码：DummyValue9988',
+    '`AUTH_TOKEN`=foo `DummyValue9988`',
+    '- `AUTH_TOKEN`=foo `DummyValue9988`',
+  ]) {
+    const result = redactSecrets(line);
+    assert.doesNotMatch(result.text, /DummyValue9988/, line);
+    assert.equal(redactSecrets(result.text).count, 0, line);
+  }
+  const sample = '`AUTH_TOKEN=DummyValue9988` then run `node test`';
+  assert.equal(redactSecrets(sample).text, '`AUTH_TOKEN=[REDACTED:SECRET]` then run `node test`');
+  const prose = 'token_budget: 2000\ntokensEstimate: 57\nmax_tokens: 127\ntokenizer: local';
+  assert.equal(redactSecrets(prose).text, prose);
+});
+
+test('credentials survive neither Markdown escaping nor short URI or multiline values', () => {
+  for (const line of [
+    '\\- \\*\\*Password:\\*\\* \\`DummyValue9988\\`\\',
+    '\\- \\`DB\\_PASS=DummyValue9988\\`',
+    '\\*\\*DB\\_PASSWORD\\*\\*: DummyValue9988',
+    'DB_PASS=foo `DummyValue9988`',
+    'PASSWORD="one\nDummyValue9988"',
+    'password: your-DummyValue9988',
+    'redis\\://:DummyValue9988@host',
+  ]) {
+    const r = redactSecrets(line);
+    assert.doesNotMatch(r.text, /DummyValue9988/, line);
+    assert.equal(redactSecrets(r.text).count, 0, line);
+  }
+  assert.equal(redactSecrets('redis://:abc@host').text, 'redis://:[REDACTED:URI_PASSWORD]@host');
+  assert.equal(redactSecrets('DB_PASSWORD="false"').text, 'DB_PASSWORD="[REDACTED:SECRET]"');
+});
+
+test('quoted secrets in titles keep valid front matter, even when read again', (t) => {
+  const cwd = workspace(t);
+  const title = 'Review DB_PASS="dog\'s DummyValue9988" now';
+  const saved = createOrUpdateHandoff({cwd, slot: 'demo', title});
+  const line = saved.markdown.split('\n')[2];
+  assert.equal(saved.title, 'Review DB_PASS="[REDACTED:SECRET]" now');
+  assert.equal(JSON.parse(line.slice(7)), saved.title);
+  assert.equal(redactSecrets(saved.markdown).count, 0);
+  const raw = saved.markdown.replace(line, 'title: ' + JSON.stringify(title));
+  assert.equal(redactSecrets(raw).text, saved.markdown);
+});
+
+test('title and agent are sanitized in API, sidecar, lists and legacy metadata repairs', (t) => {
+  const cwd = workspace(t);
+  const key = 'sk-proj-' + 'a'.repeat(28);
+  const title = 'Investigate ' + key;
+  const saved = createOrUpdateHandoff({ cwd, slot: 'demo', title, agent: 'PASS=DummyValue9988' });
+  const clean = value => assert.doesNotMatch(JSON.stringify(value), /sk-proj-|DummyValue9988/);
+  clean(saved);
+  assert.equal(saved.title, 'Investigate [REDACTED:API_KEY]');
+  assert.ok(saved.secretsRedacted >= 2);
+  assert.ok(saved.redactedTypes.includes('OPENAI_OR_ANTHROPIC_KEY'));
+  clean(fs.readFileSync(saved.metaPath, 'utf8'));
+  const labeled = createOrUpdateHandoff({ cwd, slot: 'demo', title: 'PASS=DummyValue9988' });
+  assert.equal(labeled.markdown.split('\n')[2], 'title: "PASS=[REDACTED:SECRET]"');
+  clean(labeled);
+  const legacy = { ...saved.meta, title, agent: key };
+  fs.writeFileSync(saved.metaPath, JSON.stringify(legacy));
+  fs.writeFileSync(path.join(cwd, 'later'), 'new file');
+  clean(listHandoffSlots(cwd));
+  clean(verifyHandoffDrift(cwd));
+  assert.equal(checkHandoffFile(cwd).ok, false);
+  assert.equal(checkHandoffFile(cwd, 'demo', { fix: true }).ok, true);
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+  clean(fs.readFileSync(saved.metaPath, 'utf8'));
+  fs.unlinkSync(saved.metaPath);
+  fs.writeFileSync(saved.mdPath, '# Handoff: ' + title);
+  clean(listHandoffSlots(cwd));
+  checkHandoffFile(cwd, 'demo', { fix: true, refreshMeta: true, agent: key });
+  clean(fs.readFileSync(saved.metaPath, 'utf8'));
+});
+
+test('Git verifies non-ASCII filenames, staged renames, deletions and restored files', (t) => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  const git = (...args) => execFileSync('git', args, { cwd, windowsHide: true, stdio: 'ignore' });
+  git('config', 'core.quotePath', 'true');
+  git('mv', 'app.js', '新版 代码.js');
+  fs.writeFileSync(path.join(cwd, '说明.md'), 'one');
+  const saved = createOrUpdateHandoff({ cwd, slot: 'demo' });
+  assert.deepEqual(saved.meta.staged, ['新版 代码.js']);
+  assert.deepEqual(saved.meta.untracked, ['说明.md']);
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  fs.writeFileSync(path.join(cwd, '说明.md'), 'two');
+  fs.writeFileSync(path.join(cwd, '新版 代码.js'), 'three');
+  const changed = verifyHandoffDrift(cwd);
+  assert.equal(changed.status, 'DRIFTED');
+  assert.deepEqual(changed.changedFiles.sort(), ['新版 代码.js', '说明.md'].sort());
+  fs.unlinkSync(path.join(cwd, '新版 代码.js'));
+  checkHandoffFile(cwd, 'demo', { refreshMeta: true });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  git('restore', '新版 代码.js');
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+});
+
+test('Git hash budget is inclusive and unverified dirty paths do not imply deletion', (t) => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(cwd, 'file-' + i), 'one');
+  createOrUpdateHandoff({ cwd, slot: 'demo' });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  fs.writeFileSync(path.join(cwd, 'zz'), 'one');
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+  checkHandoffFile(cwd, 'demo', { refreshMeta: true });
+  fs.writeFileSync(path.join(cwd, 'zz'), 'two');
+  const partial = verifyHandoffDrift(cwd);
+  assert.equal(partial.status, 'PARTIAL');
+  assert.deepEqual(partial.deletedFiles, []);
+  fs.unlinkSync(path.join(cwd, 'zz'));
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+});
+
+test('Git distinguishes legacy deletions, unavailable status and restored clean files', (t) => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  fs.unlinkSync(path.join(cwd, 'app.js'));
+  const saved = createOrUpdateHandoff({ cwd, slot: 'demo' });
+  const legacy = { ...saved.meta };
+  delete legacy.gitStatus;
+  fs.writeFileSync(saved.metaPath, JSON.stringify(legacy));
+  assert.equal(verifyHandoffDrift(cwd).status, 'PARTIAL');
+  fs.writeFileSync(saved.metaPath, JSON.stringify(saved.meta));
+  const index = path.join(cwd, '.git', 'index');
+  const original = fs.readFileSync(index);
+  fs.writeFileSync(index, 'invalid temporary index');
+  const unavailable = verifyHandoffDrift(cwd);
+  assert.equal(unavailable.status, 'PARTIAL');
+  assert.match(unavailable.reasons.join(' '), /status unavailable/i);
+  assert.deepEqual(unavailable.deletedFiles, []);
+  fs.writeFileSync(index, original);
+  execFileSync('git', ['restore', 'app.js'], { cwd, windowsHide: true });
+  const restored = verifyHandoffDrift(cwd);
+  assert.equal(restored.status, 'DRIFTED');
+  assert.deepEqual(restored.changedFiles, ['app.js']);
+  fs.unlinkSync(saved.metaPath);
+  assert.equal(verifyHandoffDrift(cwd).status, 'NO_META');
+});
+
+test('non-Git exact file budget, overflow and shifted scan windows do not invent new files', (t) => {
+  const cwd = workspace(t);
+  for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(cwd, 'file-' + i), 'one');
+  createOrUpdateHandoff({ cwd, slot: 'demo' });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  fs.writeFileSync(path.join(cwd, 'zz'), 'one');
+  assert.notEqual(verifyHandoffDrift(cwd).status, 'CLEAN');
+  checkHandoffFile(cwd, 'demo', { refreshMeta: true });
+  fs.writeFileSync(path.join(cwd, 'zz'), 'two');
+  const partial = verifyHandoffDrift(cwd);
+  assert.equal(partial.status, 'PARTIAL');
+  assert.match(partial.reasons.join(' '), /500/);
+  fs.unlinkSync(path.join(cwd, 'file-0'));
+  const v = verifyHandoffDrift(cwd);
+  assert.equal(v.status, 'DRIFTED');
+  assert.deepEqual(v.deletedFiles, ['file-0']);
+  assert.deepEqual(v.newDirtyFiles, []);
+});
+
+test('depth and file size limits distinguish incomplete scans from confirmed edits', (t) => {
+  const cwd = workspace(t);
+  const dir = path.join(cwd, ...Array(6).fill('dir'));
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'data.bin');
+  fs.writeFileSync(file, Buffer.alloc(2 ** 21));
+  fs.mkdirSync(path.join(cwd, 'node_modules'));
+  fs.writeFileSync(path.join(cwd, 'node_modules', 'ignored'), 'ignored');
+  createOrUpdateHandoff({ cwd, slot: 'demo' });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  fs.appendFileSync(file, 'x');
+  assert.notEqual(verifyHandoffDrift(cwd).status, 'CLEAN');
+  checkHandoffFile(cwd, 'demo', { refreshMeta: true });
+  assert.equal(verifyHandoffDrift(cwd).status, 'PARTIAL');
+  fs.writeFileSync(file, 'small');
+  assert.notEqual(verifyHandoffDrift(cwd).status, 'CLEAN');
+  fs.mkdirSync(path.join(dir, 'deeper'));
+  fs.writeFileSync(path.join(dir, 'deeper', 'x'), 'one');
+  checkHandoffFile(cwd, 'demo', { refreshMeta: true });
+  fs.writeFileSync(path.join(dir, 'deeper', 'x'), 'two');
+  assert.equal(verifyHandoffDrift(cwd).status, 'PARTIAL');
+  fs.writeFileSync(file, 'modified');
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+});
+
+test('an empty baseline detects additions, legacy partial lists only prove changes to known files', (t) => {
+  const cwd = workspace(t);
+  createOrUpdateHandoff({ cwd, slot: 'demo' });
+  fs.writeFileSync(path.join(cwd, 'new'), 'one');
+  assert.deepEqual(verifyHandoffDrift(cwd).newDirtyFiles, ['new']);
+  const { meta, metaPath } = createOrUpdateHandoff({ cwd, slot: 'demo' });
+  delete meta.knownFiles;
+  delete meta.coverage;
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  fs.writeFileSync(path.join(cwd, 'unknown'), 'two');
+  const legacy = verifyHandoffDrift(cwd);
+  assert.equal(legacy.status, 'PARTIAL');
+  assert.deepEqual(legacy.newDirtyFiles, []);
+  fs.writeFileSync(path.join(cwd, 'new'), 'three');
+  assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
+});
+
+test('cross-agent installer: auto-detects agents, installs self-contained runtime, uninstalls cleanly', () => {
+  const fakeHome = makeTempDir('handoff-home-');
+  const fakeProj = makeTempDir('handoff-proj-');
+  try {
+    // Pretend user has Claude Code and Antigravity configured globally
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
+
+    const res = installSkills({ scope: 'global', homeDir: fakeHome, projectDir: fakeProj });
+    const installedTargets = res.installed.map((i) => i.target).sort();
+    assert.deepEqual(installedTargets, ['agents', 'antigravity', 'claude']);
+
+    // Run the installed standalone skill script directly in an unrelated workspace (zero external deps!)
+    const standaloneScript = path.join(
+      fakeHome,
+      '.gemini',
+      'config',
+      'skills',
+      'handoff',
+      'scripts',
+      'handoff.mjs'
+    );
+    assert.ok(fs.existsSync(standaloneScript));
+
+    const snapOut = execFileSync(
+      process.execPath,
+      [standaloneScript, 'snap', 'smoke', '--dir', fakeProj, '--no-copy', '--json'],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    const parsed = JSON.parse(snapOut);
+    assert.equal(parsed.slot, 'smoke');
+    assert.ok(fs.existsSync(parsed.mdPath));
+
+    const doc = inspectInstallations({ homeDir: fakeHome, projectDir: fakeProj });
+    assert.equal(doc.find((r) => r.target === 'claude').globalInstalled, true);
+    assert.equal(doc.find((r) => r.target === 'antigravity').globalInstalled, true);
+
+    const removed = uninstallSkills({ scope: 'global', homeDir: fakeHome, projectDir: fakeProj });
+    assert.equal(removed.removed.length, 6); // 3 targets * 2 skills
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(fakeProj, { recursive: true, force: true });
+  }
+});

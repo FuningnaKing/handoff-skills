@@ -1,0 +1,1107 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const HANDOFF_DIR = '.handoff';
+export const META_DIR = '.meta';
+export const HISTORY_DIR = 'history';
+
+const IGNORED_DIRS = new Set([
+  '.git',
+  '.handoff',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  '.nuxt',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'target',
+  '.cache',
+  '.turbo',
+]);
+
+const SECRET_RULES = [
+  {
+    name: 'PEM_PRIVATE_KEY',
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replace: '[REDACTED:PEM_PRIVATE_KEY]',
+  },
+  {
+    name: 'OPENAI_OR_ANTHROPIC_KEY',
+    re: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g,
+    replace: '[REDACTED:API_KEY]',
+  },
+  {
+    name: 'GITHUB_TOKEN',
+    re: /\b(?:gh[pousr]\\?_[A-Za-z0-9]{20,}|github\\?_pat\\?_(?:[A-Za-z0-9]|\\?_){20,})\b/g,
+    replace: '[REDACTED:GITHUB_TOKEN]',
+  },
+  {
+    name: 'GOOGLE_API_KEY',
+    re: /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+    replace: '[REDACTED:GOOGLE_API_KEY]',
+  },
+  {
+    name: 'AWS_ACCESS_KEY',
+    re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+    replace: '[REDACTED:AWS_ACCESS_KEY]',
+  },
+  {
+    name: 'SLACK_TOKEN',
+    re: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+    replace: '[REDACTED:SLACK_TOKEN]',
+  },
+  {
+    name: 'STRIPE_KEY',
+    re: /\b(?:pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g,
+    replace: '[REDACTED:STRIPE_KEY]',
+  },
+  {
+    name: 'JWT_TOKEN',
+    re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    replace: '[REDACTED:JWT]',
+  },
+  {
+    name: 'BEARER_TOKEN',
+    re: /\b(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})\b/gi,
+    replace: '$1[REDACTED:BEARER_TOKEN]',
+  },
+  {
+    name: 'URI_CREDENTIAL',
+    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi,
+    replace: '$1[REDACTED:URI_PASSWORD]$3',
+  },
+];
+
+// Match the key separately so a non-credential (e.g. "title:") never consumes
+// a credential later on the same line. Markdown allows the colon inside bold.
+const CREDENTIAL_PREFIX = /(?:^|[\s>*+\-`"'({[,])(?:\\?\*\\?\*)?(?:\\?["'`])?(api[ \t]+(?:key|密钥)|(?:[a-z0-9\u4e00-\u9fff-]|\\?_)+)(?:\\?["'`])?(?:\\?\*\\?\*)?[ \t]*([:=：])(?:\\?\*\\?\*)?/gim;
+const CREDENTIAL_KEY = /(?:API_?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|(?:^|_)PASS|密码|密钥|令牌|口令)(?:$|_|\d|value$)/i;
+const METRIC_KEY = /^(?:max_?tokens?|tokens?_?(?:estimate|count|budget|limit|usage)|secrets?_?(?:found|fixed|redacted))$/i;
+const SAFE_VALUE = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:api[-_ ]?key|token|password|secret)>|\$\{[a-z_]\w*\}|(?:process\.env|os\.environ|os\.getenv|config|env|args|req|this)[.([][\w.'"\]()]+)$/i;
+// The closing quote must match the opener. Escaped characters and other
+// quote types belong to the value. An unclosed quote runs to the line end.
+const QUOTED_VALUE = /(["'`])((?:\\(?:[^\r\n]|(?=[\r\n]|$))|(?!\1)[^\\\r\n])*)(?:\1|(?=[\r\n]|$))/y;
+const BARE_VALUE = /[^\r\n]+/y;
+// Continue a quoted .env value only through a matching close. Stop at
+// section breaks and new assignments so a typo cannot eat the next section.
+const CONTINUATION = /(["'])(?:\\[^\r\n]|(?!\1)[^\\\r\n]|\r?\n(?![ \t]*(?:\r?\n|#|[a-z_]\w*[ \t]*=)))*\1/iy;
+
+function redactCredentials(text, types) {
+  let count = 0;
+  let cursor = 0;
+  let result = '';
+  CREDENTIAL_PREFIX.lastIndex = 0;
+  for (let match; (match = CREDENTIAL_PREFIX.exec(text));) {
+    const key = match[1].replaceAll('\\_', '_').replace(/[- \t]+/g, '_');
+    const separator = match[2];
+    if (METRIC_KEY.test(key) || !CREDENTIAL_KEY.test(key)) continue;
+    let start = CREDENTIAL_PREFIX.lastIndex;
+    while (text[start] === ' ' || text[start] === '\t') start++;
+    QUOTED_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
+    const quoted = QUOTED_VALUE.exec(text);
+    let value;
+    if (quoted) {
+      value = quoted[2];
+      if (quoted[0].length === value.length + 1) {
+        CONTINUATION.lastIndex = start;
+        const multiline = CONTINUATION.exec(text);
+        if (multiline) value = multiline[0].slice(1, -1);
+      }
+      start++;
+    } else {
+      const bare = BARE_VALUE.exec(text);
+      if (!bare) continue;
+      // A literal # within a password is data, not a trailing comment.
+      value = bare[0].split(/[ \t]+#/, 1)[0].trimEnd();
+      // Only a key opened inside inline code has a closing backtick.
+      if (match[0].split('`').length === 2 && match[0].indexOf('`') < match[0].indexOf(match[1])) {
+        value = value.split(/\\?`/, 1)[0];
+      }
+      if (/^token$/i.test(key) && separator === ':' &&
+          /^(?:keep under|estimated at|about|up to)\s+[\d,.]+\s+tokens?\b/i.test(value)) continue;
+    }
+    if (!value || SAFE_VALUE.test(value.trim())) continue;
+    result += text.slice(cursor, start) + '[REDACTED:SECRET]';
+    cursor = start + value.length;
+    CREDENTIAL_PREFIX.lastIndex = cursor;
+    types.add(quoted ? 'QUOTED_SECRET' : separator === '=' ? 'ENV_ASSIGN_SECRET' : 'COLON_CREDENTIAL_SECRET');
+    count++;
+  }
+  return { text: result + text.slice(cursor), count };
+}
+
+/**
+ * Redacts API keys, tokens, PEM blocks, URI passwords, and .env secrets
+ * deterministically before anything is written to disk or copied to clipboard.
+ */
+export function redactSecrets(input) {
+  let text = String(input ?? '');
+  let count = 0;
+  const types = new Set();
+
+  for (const rule of SECRET_RULES) {
+    rule.re.lastIndex = 0;
+    let ruleHits = 0;
+    if (typeof rule.replace === 'function') {
+      text = text.replace(rule.re, (...args) => {
+        const fullMatch = args[0];
+        const next = rule.replace(...args);
+        if (next !== fullMatch) ruleHits++;
+        return next;
+      });
+    } else {
+      text = text.replace(rule.re, (...args) => {
+        const fullMatch = args[0];
+        // Emulate standard replacement template ($1, $2, $3) accurately
+        const next = rule.replace.replace(/\$(\d+)/g, (_, idx) => args[Number(idx)] ?? '');
+        if (next !== fullMatch) ruleHits++;
+        return next;
+      });
+    }
+    if (ruleHits > 0) {
+      count += ruleHits;
+      types.add(rule.name);
+    }
+  }
+
+  // The title is a JSON-quoted scalar. Scan its decoded value so embedded
+  // quotes don't change how much of the header the credential matcher eats.
+  const parts = text.split(/^(title:[ \t]*"[^\r\n]*"[ \t]*)$/m);
+  for (let i = 0; i < parts.length; i++) {
+    let decoded;
+    if (i % 2) {
+      try { decoded = JSON.parse(parts[i].slice(6)); } catch { /* scan malformed input as ordinary text */ }
+    }
+    const credentials = redactCredentials(decoded ?? parts[i], types);
+    count += credentials.count;
+    if (credentials.count) {
+      parts[i] = decoded === undefined ? credentials.text : 'title: ' + JSON.stringify(credentials.text);
+    }
+  }
+  return { text: parts.join(''), count, types: [...types] };
+}
+
+// Some chat editors serialize pasted text as escaped Markdown. Only unwrap
+// a complete, recognizable handoff, never arbitrary paths or code samples.
+function unwrapChatPaste(text) {
+  if (!/^\\---\\\r?\nslot: [^\r\n]+\\\r?\n/.test(text) ||
+      !/^\\---\\\r?\n(?:\\\r?\n)*\\# Handoff: /m.test(text)) return text;
+  return text
+    .replace(/\\\r?\n/g, '\n')
+    .replace(/^(?:&#x20;[ \t]*)+/gm, '  ')
+    .replace(/^([ \t]*)\\([#>-])/gm, '$1$2')
+    .replace(/^(\d+)\\\./gm, '$1.')
+    // Preserve separators in inline Windows paths such as C:\_src\*.js.
+    .replace(/\\`((?:[a-z]:\\|\\\\)[^\r\n]*?)\\`|\\([`*_:<>])/gi,
+      (_, windowsPath, mark) => windowsPath ? '`' + windowsPath + '`' : mark);
+}
+
+// Render the handoff template for chat without modifying the Markdown file.
+// Match inline code first so glob patterns and literal Windows paths survive.
+function plainHandoff(markdown) {
+  const lines = markdown.split(/\r?\n/);
+  const headerEnd = lines[0] === '---' ? lines.indexOf('---', 1) : -1;
+  const output = [];
+  for (const [index, line] of lines.entries()) {
+    if (headerEnd > 0 && index <= headerEnd) {
+      if (index > 0 && index < headerEnd) output.push(line);
+      continue;
+    }
+    const trimmed = line.trimStart();
+    if (/^<!-- (?:Fill in|Confirmed|Approaches|Ordered).*-->$/.test(trimmed)) continue;
+    const text = trimmed
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^(\d+)\.\s+/, '$1 · ')
+      .replace(/^[-*+]\s+/, line === trimmed ? '• ' : '◦ ')
+      .replace(/^>\s?/, '│ ')
+      .replace(/`([^`]+)`|\*\*((?:[^*`]|`[^`]+`)+)\*\*/g,
+        (_, code, bold) => code ?? bold.replace(/`([^`]+)`/g, '$1'));
+    output.push(text);
+  }
+  return output.join('\n');
+}
+
+export function readHandoffContent(mdPath, plain = false) {
+  const raw = fs.readFileSync(mdPath, 'utf8');
+  const safe = redactSecrets(plain ? unwrapChatPaste(raw) : raw);
+  if (!plain) return safe;
+  // Removing markup can expose credential names split by formatting.
+  const rendered = redactSecrets(plainHandoff(safe.text));
+  return { text: rendered.text, ...redactionSummary(safe, rendered) };
+}
+
+/**
+ * Estimates LLM token count (calibrated for mixed English & CJK text).
+ */
+export function estimateTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  const cjk = (s.match(/[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/g) || []).length;
+  const other = s.length - cjk;
+  return Math.ceil(cjk * 0.7 + other / 3.8);
+}
+
+/**
+ * Sanitizes a user or branch slot name into a safe cross-platform filename stem.
+ */
+export function sanitizeSlot(raw, fallback = 'default') {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\\/]+/g, '-')
+    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_.]+|[-_.]+$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function runGit(cwd, args) {
+  try {
+    const out = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { ok: true, stdout: args.includes('-z') ? out : out.replace(/\r\n/g, '\n') };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_DIR_DEPTH = 6;
+const MAX_FILES = 500;
+const MAX_DIRTY = 200;
+
+// Inventory completeness and fingerprint coverage are independent. For
+// example, a large file has a known path, but no comparable fingerprint.
+function markIncomplete(coverage, reason, missingPaths = false) {
+  if (missingPaths) coverage.listComplete = false;
+  if (!coverage.reasons.includes(reason)) coverage.reasons.push(reason);
+}
+
+export function hashFile(absPath, coverage = { reasons: [] }) {
+  try {
+    const stat = fs.lstatSync(absPath);
+    if (!stat.isFile()) {
+      markIncomplete(coverage, 'Non-regular file or symbolic link skipped.');
+    } else if (stat.size > MAX_FILE_BYTES) {
+      markIncomplete(coverage, 'File exceeds the 2 MiB hash limit.');
+    } else {
+      const buf = fs.readFileSync(absPath);
+      return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    }
+  } catch {
+    markIncomplete(coverage, 'Could not read a file for hashing.');
+  }
+  return null;
+}
+
+function scanWorkspaceFiles(rootDir, coverage) {
+  const found = [];
+  function walk(dir, depth) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      markIncomplete(coverage, 'Could not list a directory.', true);
+      return;
+    }
+    // Pick the same window across filesystems, independent of modification time.
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const ent of entries) {
+      if (IGNORED_DIRS.has(ent.name)) continue;
+      const abs = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth >= MAX_DIR_DEPTH) {
+          markIncomplete(coverage, `Directory depth exceeds ${MAX_DIR_DEPTH}.`, true);
+        } else if (walk(abs, depth + 1)) {
+          return true;
+        }
+      } else if (ent.isFile()) {
+        if (found.length === MAX_FILES) {
+          markIncomplete(coverage, `Workspace exceeds ${MAX_FILES} files.`, true);
+          return true;
+        }
+        const rel = path.relative(rootDir, abs).split(path.sep).join('/');
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.lstatSync(abs).mtimeMs;
+        } catch {
+          markIncomplete(coverage, 'Could not inspect a workspace file.');
+        }
+        found.push({ rel, abs, mtimeMs });
+      } else {
+        markIncomplete(coverage, 'Non-regular file or symbolic link skipped.', true);
+      }
+    }
+  }
+  walk(rootDir, 0);
+  return found;
+}
+
+function findGitRoot(cwd) {
+  const top = runGit(cwd, ['rev-parse', '--show-toplevel']);
+  return top.ok && top.stdout ? path.resolve(top.stdout.replace(/\n$/, '')) : null;
+}
+
+function isGitDeletion(xy) {
+  return xy[1] === 'D' || xy === 'D ';
+}
+
+/**
+ * Collects a deterministic, read-only workspace snapshot (Git or non-Git).
+ */
+export function collectWorkspaceSnapshot(cwd = process.cwd()) {
+  const root = path.resolve(cwd);
+  const repoRoot = findGitRoot(root);
+  const coverage = { listComplete: true, reasons: [] };
+  const fileHashes = Object.create(null);
+  const isGit = Boolean(repoRoot);
+  if (!isGit) {
+    if (fs.existsSync(path.join(root, '.git'))) {
+      markIncomplete(coverage, 'Could not resolve Git repository.', true);
+    }
+    const entries = scanWorkspaceFiles(root, coverage);
+    const allFiles = entries.map(f => f.rel);
+    for (const f of entries) {
+      const h = hashFile(f.abs, coverage);
+      if (h) fileHashes[f.rel] = h;
+    }
+    const recent = entries.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 20);
+    return {
+      vcs: 'none',
+      root,
+      branch: null,
+      headSha: null,
+      headSubject: null,
+      staged: [],
+      modified: [],
+      untracked: [],
+      recentFiles: recent.map((f) => f.rel),
+      knownFiles: allFiles,
+      coverage,
+      diffStat: '',
+      recentCommits: [],
+      fileHashes,
+    };
+  }
+
+  const branchRes = runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD']);
+  const branch = branchRes.ok ? branchRes.stdout.trim() : 'HEAD';
+  const headRes = runGit(repoRoot, ['rev-parse', '--short=12', 'HEAD']);
+  const headSha = headRes.ok ? headRes.stdout.trim() : null;
+  const subjRes = runGit(repoRoot, ['log', '-1', '--pretty=%s']);
+  const headSubject = subjRes.ok ? subjRes.stdout.trim() : null;
+  const logRes = runGit(repoRoot, ['log', '-n', '3', '--pretty=%h %s']);
+  const recentCommits = logRes.ok
+    ? logRes.stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : [];
+
+  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall']);
+  const staged = [];
+  const modified = [];
+  const untracked = [];
+  const gitStatus = Object.create(null);
+
+  if (!statusRes.ok) {
+    markIncomplete(coverage, 'Git status unavailable.', true);
+  } else {
+    // Porcelain -z emits raw paths. A rename/copy is destination NUL source NUL.
+    const records = statusRes.stdout.split('\0');
+    for (let i = 0; i < records.length - 1; i++) {
+      const xy = records[i].slice(0, 2);
+      const rel = records[i].slice(3);
+      if (/[RC]/.test(xy)) i++;
+      if (rel === '.handoff' || rel.startsWith('.handoff/')) continue;
+      gitStatus[rel] = xy;
+      if (xy === '??') {
+        untracked.push(rel);
+      } else {
+        if (xy[0] !== ' ') staged.push(rel);
+        if (xy[1] !== ' ') modified.push(rel);
+      }
+    }
+  }
+
+  const diffStatRes = runGit(repoRoot, ['diff', '--stat', 'HEAD']);
+  const diffStatFallback = !diffStatRes.ok ? runGit(repoRoot, ['diff', '--stat']) : diffStatRes;
+  const diffStatLines = (diffStatFallback.stdout || '')
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter(Boolean);
+  const diffStat =
+    diffStatLines.length > 25
+      ? [...diffStatLines.slice(0, 24), `... (${diffStatLines.length - 24} more lines omitted)`].join('\n')
+      : diffStatLines.join('\n');
+
+  const knownFiles = Object.keys(gitStatus);
+  const toHash = knownFiles.filter(rel => !isGitDeletion(gitStatus[rel]));
+  if (toHash.length > MAX_DIRTY) {
+    markIncomplete(coverage, `More than ${MAX_DIRTY} dirty Git files to hash.`);
+  }
+  for (const rel of toHash.slice(0, MAX_DIRTY)) {
+    const h = hashFile(path.join(repoRoot, rel), coverage);
+    if (h) fileHashes[rel] = h;
+  }
+
+  return {
+    vcs: 'git',
+    root: repoRoot,
+    branch,
+    headSha,
+    headSubject,
+    staged,
+    modified,
+    untracked,
+    knownFiles,
+    gitStatus,
+    coverage,
+    recentFiles: [],
+    diffStat,
+    recentCommits,
+    fileHashes,
+  };
+}
+
+/**
+ * Ensures `.handoff/` is excluded locally via `.git/info/exclude` without
+ * touching the repository's tracked `.gitignore`.
+ */
+export function ensureGitExclude(repoRoot) {
+  try {
+    const gitDirRes = runGit(repoRoot, ['rev-parse', '--git-common-dir']);
+    if (!gitDirRes.ok || !gitDirRes.stdout.trim()) return false;
+    const rawGitDir = gitDirRes.stdout.trim();
+    const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(repoRoot, rawGitDir);
+    const infoDir = path.join(gitDir, 'info');
+    const excludeFile = path.join(infoDir, 'exclude');
+    fs.mkdirSync(infoDir, { recursive: true });
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+    const lines = existing.split(/\r?\n/).map((l) => l.trim());
+    if (lines.includes('.handoff/') || lines.includes('.handoff')) return false;
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(excludeFile, `${prefix}# handoff-skills local slots\n.handoff/\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getHandoffPaths(cwd, slot) {
+  const root = path.resolve(cwd);
+  const dir = path.join(root, HANDOFF_DIR);
+  const metaDir = path.join(dir, META_DIR);
+  const historyDir = path.join(dir, HISTORY_DIR);
+  const safeSlot = sanitizeSlot(slot);
+  return {
+    root,
+    dir,
+    metaDir,
+    historyDir,
+    slot: safeSlot,
+    mdPath: path.join(dir, `${safeSlot}.md`),
+    metaPath: path.join(metaDir, `${safeSlot}.json`),
+  };
+}
+
+export function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
+  );
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function formatArchiveStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+export function archiveExistingSlot(paths, now = new Date()) {
+  if (!fs.existsSync(paths.mdPath)) return null;
+  fs.mkdirSync(paths.historyDir, { recursive: true });
+  const stem = path.join(paths.historyDir, `${paths.slot}_${formatArchiveStamp(now)}`);
+  // Reserve the destination during the copy, even across concurrent writers.
+  for (let i = 0; ; i++) {
+    const dest = i === 0 ? `${stem}.md` : `${stem}_${i}.md`;
+    try {
+      fs.copyFileSync(paths.mdPath, dest, fs.constants.COPYFILE_EXCL);
+      return dest;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+export function formatFactSnapshotBlock(snap, extraErrorLog = '') {
+  const lines = [];
+  if (snap.vcs === 'git') {
+    lines.push(`- **Repo**: \`${path.basename(snap.root)}\` | **Branch**: \`${snap.branch}\` | **HEAD**: \`${snap.headSha || 'none'}\`${snap.headSubject ? ` (${snap.headSubject})` : ''}`);
+    const dirtyAll = [
+      ...snap.staged.map((f) => `staged: \`${f}\``),
+      ...snap.modified.map((f) => `modified: \`${f}\``),
+      ...snap.untracked.map((f) => `untracked: \`${f}\``),
+    ];
+    if (snap.coverage?.listComplete === false) {
+      lines.push('- **Working Tree**: status unavailable');
+    } else if (dirtyAll.length === 0) {
+      lines.push('- **Working Tree**: clean');
+    } else {
+      const shown = dirtyAll.slice(0, 25);
+      lines.push(`- **Working Tree (${dirtyAll.length} change${dirtyAll.length === 1 ? '' : 's'})**:`);
+      for (const item of shown) lines.push(`  - ${item}`);
+      if (dirtyAll.length > shown.length) {
+        lines.push(`  - ... (+${dirtyAll.length - shown.length} more)`);
+      }
+    }
+    if (snap.diffStat) {
+      lines.push('- **Diff Summary**:');
+      for (const dl of snap.diffStat.split('\n')) {
+        lines.push(`  - \`${dl.trim()}\``);
+      }
+    }
+  } else {
+    lines.push(`- **Directory**: \`${path.basename(snap.root)}\` (non-Git workspace)`);
+    if (snap.recentFiles.length > 0) {
+      lines.push('- **Recently Modified Files**:');
+      for (const f of snap.recentFiles.slice(0, 15)) {
+        lines.push(`  - \`${f}\``);
+      }
+    }
+  }
+
+  if (snap.coverage?.reasons.length) {
+    lines.push('- **Partial verification** — ' + snap.coverage.reasons.join(' '));
+  }
+
+  if (extraErrorLog.trim()) {
+    const tailLines = extraErrorLog.replace(/\r\n/g, '\n').split('\n').slice(-20);
+    lines.push('', '### Last Command / Error Output (Tail)');
+    for (const tl of tailLines) {
+      lines.push(`> ${tl}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+export function resolveDefaultSlot(snap, explicitSlot) {
+  if (explicitSlot && String(explicitSlot).trim()) {
+    return sanitizeSlot(explicitSlot);
+  }
+  if (snap.vcs === 'git' && snap.branch && !['main', 'master', 'HEAD', 'detached'].includes(snap.branch)) {
+    return sanitizeSlot(snap.branch);
+  }
+  return 'default';
+}
+
+export function buildHandoffDocument({
+  slot,
+  title,
+  agent = 'unknown',
+  snap,
+  goal = '',
+  verified = '',
+  deadEnds = '',
+  nextSteps = '',
+  errorLog = '',
+  now = new Date(),
+}) {
+  const iso = now.toISOString();
+  const facts = formatFactSnapshotBlock(snap, errorLog);
+  const rawDoc = [
+    '---',
+    `slot: ${slot}`,
+    `title: ${JSON.stringify(title || slot)}`,
+    `updated_at: ${iso}`,
+    `agent: ${agent}`,
+    `branch: ${snap.branch || 'none'}`,
+    `head_sha: ${snap.headSha || 'none'}`,
+    '---',
+    '',
+    `# Handoff: ${title || slot}`,
+    '',
+    '## 1. Goal & Current State',
+    goal.trim() || '<!-- Fill in 1-3 concise bullets: what we are building/fixing and exact current status -->',
+    '',
+    '## 2. Verified Facts & Decisions',
+    verified.trim() || '<!-- Confirmed file paths/line numbers, root causes, and settled design choices -->',
+    '',
+    '## 3. Dead Ends (DO NOT RETRY)',
+    deadEnds.trim() || '<!-- Approaches already tried that failed and WHY — prevents the next agent from repeating mistakes -->',
+    '',
+    '## 4. Exact Next Steps',
+    nextSteps.trim() || '<!-- Ordered checklist with exact file paths and verification commands -->',
+    '',
+    '## 5. Workspace Fact Snapshot (Deterministic)',
+    facts,
+    '',
+  ].join('\n');
+
+  return redactSecrets(rawDoc);
+}
+
+function readMetadata(file) {
+  try {
+    const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotMetadata(snap) {
+  const { vcs, root, branch, headSha, staged, modified, untracked,
+    knownFiles, gitStatus, coverage, fileHashes } = snap;
+  return { vcs, root, branch, headSha, staged, modified, untracked,
+    knownFiles, gitStatus, coverage, fileHashes };
+}
+
+function redactionSummary(...results) {
+  return {
+    count: results.reduce((n, r) => n + r.count, 0),
+    types: [...new Set(results.flatMap(r => r.types))],
+  };
+}
+
+/**
+ * Generates or updates a handoff slot deterministically, archives any previous
+ * version of that slot, writes clean metadata for drift detection, and updates
+ * `.git/info/exclude`.
+ */
+export function createOrUpdateHandoff(options = {}) {
+  const cwd = path.resolve(options.cwd || process.cwd());
+  const snap = collectWorkspaceSnapshot(cwd);
+  const workspaceRoot = snap.root;
+  const slot = resolveDefaultSlot(snap, options.slot);
+  const safeTitle = redactSecrets(options.title || options.slot || slot);
+  const safeAgent = redactSecrets(options.agent || 'cli');
+  const title = safeTitle.text;
+  const paths = getHandoffPaths(workspaceRoot, slot);
+  const now = options.now || new Date();
+
+  let redactedResult;
+  if (typeof options.rawMarkdown === 'string' && options.rawMarkdown.trim()) {
+    redactedResult = redactSecrets(options.rawMarkdown);
+  } else {
+    redactedResult = buildHandoffDocument({
+      slot,
+      title,
+      agent: safeAgent.text,
+      snap,
+      goal: options.goal || '',
+      verified: options.verified || '',
+      deadEnds: options.deadEnds || '',
+      nextSteps: options.nextSteps || '',
+      errorLog: options.errorLog || '',
+      now,
+    });
+  }
+
+  const archivedPath = archiveExistingSlot(paths, now);
+  atomicWriteFile(paths.mdPath, redactedResult.text);
+
+  const summary = redactionSummary(redactedResult, safeTitle, safeAgent);
+  const meta = {
+    slot,
+    title,
+    agent: safeAgent.text,
+    updatedAt: now.toISOString(),
+    ...snapshotMetadata(snap),
+    tokensEstimate: estimateTokens(redactedResult.text),
+    secretsRedacted: summary.count,
+  };
+  atomicWriteFile(paths.metaPath, JSON.stringify(meta, null, 2) + '\n');
+
+  const excludedAdded = snap.vcs === 'git' ? ensureGitExclude(workspaceRoot) : false;
+
+  return {
+    slot,
+    title,
+    mdPath: paths.mdPath,
+    metaPath: paths.metaPath,
+    archivedPath,
+    excludedAdded,
+    markdown: redactedResult.text,
+    tokensEstimate: meta.tokensEstimate,
+    secretsRedacted: summary.count,
+    redactedTypes: summary.types,
+    meta,
+  };
+}
+
+/**
+ * Lists all active handoff slots in a workspace sorted by most recently updated.
+ */
+export function listHandoffSlots(cwd = process.cwd()) {
+  const root = findGitRoot(cwd) || path.resolve(cwd);
+  const dir = path.join(root, HANDOFF_DIR);
+  if (!fs.existsSync(dir)) return [];
+
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const items = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.md')) continue;
+    const slot = ent.name.slice(0, -3);
+    const mdPath = path.join(dir, ent.name);
+    const metaPath = path.join(dir, META_DIR, `${slot}.json`);
+    const meta = readMetadata(metaPath);
+    const stat = fs.statSync(mdPath);
+    const content = fs.readFileSync(mdPath, 'utf8');
+    const titleMatch = content.match(/^#\s+Handoff:\s*(.+)$/m);
+    items.push({
+      slot,
+      title: redactSecrets(meta?.title || (titleMatch ? titleMatch[1].trim() : slot)).text,
+      updatedAt: meta?.updatedAt || stat.mtime.toISOString(),
+      updatedMs: meta?.updatedAt ? Date.parse(meta.updatedAt) : stat.mtimeMs,
+      branch: meta?.branch || null,
+      headSha: meta?.headSha || null,
+      tokensEstimate: estimateTokens(content),
+      mdPath,
+      metaPath,
+      hasMeta: Boolean(meta),
+    });
+  }
+
+  items.sort((a, b) => b.updatedMs - a.updatedMs);
+  return items;
+}
+
+/**
+ * Resolves a slot name or 1-based list index. If omitted and exactly one slot
+ * exists, auto-selects it; if multiple exist, returns ambiguous list so the
+ * caller/agent can prompt the user to pick cleanly.
+ */
+export function resolveSlotForPickup(cwd = process.cwd(), selector = '') {
+  const slots = listHandoffSlots(cwd);
+  if (slots.length === 0) {
+    return { status: 'empty', slots: [] };
+  }
+
+  const trimmed = String(selector ?? '').trim();
+  if (!trimmed) {
+    if (slots.length === 1) {
+      return { status: 'matched', slot: slots[0], slots };
+    }
+    return { status: 'ambiguous', slots };
+  }
+
+  // Numeric index (1-based)
+  if (/^\d+$/.test(trimmed)) {
+    const idx = Number(trimmed) - 1;
+    if (idx >= 0 && idx < slots.length) {
+      return { status: 'matched', slot: slots[idx], slots };
+    }
+  }
+
+  const safe = sanitizeSlot(trimmed);
+  const exact = slots.find((s) => s.slot === safe || s.slot === trimmed);
+  if (exact) return { status: 'matched', slot: exact, slots };
+
+  const partial = slots.filter(
+    (s) =>
+      s.slot.includes(safe) ||
+      s.title.toLowerCase().includes(trimmed.toLowerCase())
+  );
+  if (partial.length === 1) {
+    return { status: 'matched', slot: partial[0], slots };
+  }
+  if (partial.length > 1) {
+    return { status: 'ambiguous', slots: partial };
+  }
+
+  return { status: 'not_found', selector: trimmed, slots };
+}
+
+// A missing entry in a truncated scan is not proof of deletion. Probe only
+// local descendants, without following links or trusting paths from a sidecar.
+function definitelyMissing(root, rel) {
+  if (typeof rel !== 'string' || !rel || path.isAbsolute(rel)) return false;
+  let dir = root;
+  for (const part of rel.split('/')) {
+    if (!part || part === '.' || part === '..' || /[\\:\0]/.test(part)) return false;
+    dir = path.join(dir, part);
+    try {
+      if (fs.lstatSync(dir).isSymbolicLink()) return false;
+    } catch (error) {
+      return error.code === 'ENOENT' || error.code === 'ENOTDIR';
+    }
+  }
+  return false;
+}
+
+/**
+ * Compare confirmed observations first, then report gaps in either scan.
+ */
+export function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
+  const resolved = resolveSlotForPickup(cwd, slotSelector);
+  if (resolved.status !== 'matched') {
+    return { ok: false, resolution: resolved };
+  }
+
+  const target = resolved.slot;
+  const current = collectWorkspaceSnapshot(cwd);
+  const meta = readMetadata(target.metaPath);
+
+  if (!meta) {
+    return {
+      ok: true,
+      slot: target.slot,
+      mdPath: target.mdPath,
+      status: 'NO_META',
+      drifted: false,
+      reasons: ['No sidecar metadata found (handwritten or imported handoff file).'],
+      changedFiles: [],
+      deletedFiles: [],
+      newDirtyFiles: [],
+    };
+  }
+
+  const reasons = [];
+  const changedFiles = [];
+  const deletedFiles = [];
+  const newDirtyFiles = [];
+
+  const gaps = new Set();
+  const git = current.vcs === 'git';
+  const prevHashes = meta.fileHashes || {};
+  const previous = new Set(Array.isArray(meta.knownFiles) ? meta.knownFiles : Object.keys(prevHashes));
+  const present = new Set(current.knownFiles);
+  const baselineComplete = meta.coverage?.listComplete === true && Array.isArray(meta.knownFiles)
+    && (!git || !!meta.gitStatus);
+  if (!baselineComplete) gaps.add('Incomplete or legacy file list. Review files before running check --refresh-meta.');
+  for (const scan of [meta, current]) {
+    if (!Array.isArray(scan.coverage?.reasons)) {
+      gaps.add('Snapshot has no coverage record.');
+    } else {
+      for (const reason of scan.coverage.reasons) gaps.add(reason);
+    }
+  }
+
+  if (meta.vcs !== current.vcs) {
+    if (!current.coverage.listComplete || !meta.vcs) gaps.add('Cannot compare workspace types.');
+    else reasons.push(`Workspace changed: ${meta.vcs} -> ${current.vcs}`);
+  } else {
+    if (git) {
+      if (meta.branch !== current.branch) reasons.push(`Branch changed: ${meta.branch} -> ${current.branch}`);
+      if (meta.headSha !== current.headSha) reasons.push(`HEAD moved: ${meta.headSha || 'none'} -> ${current.headSha || 'none'}`);
+    }
+    for (const rel of previous) {
+      const before = git && Object.hasOwn(meta.gitStatus || {}, rel) ? meta.gitStatus[rel] : null;
+      if (!present.has(rel)) {
+        if (git && !current.coverage.listComplete) continue;
+        if ((!git && current.coverage.listComplete) || definitelyMissing(current.root, rel)) {
+          deletedFiles.push(rel);
+        } else if (git) {
+          // A previously dirty path can disappear from status by being restored.
+          changedFiles.push(rel);
+        }
+        continue;
+      }
+      const after = git ? current.gitStatus[rel] : null;
+      if (after && isGitDeletion(after)) {
+        if (!before) {
+          if (Object.hasOwn(prevHashes, rel)) deletedFiles.push(rel);
+          else gaps.add('Missing prior Git status for a deleted file.');
+        } else if (!isGitDeletion(before)) deletedFiles.push(rel);
+        else if (before !== after) changedFiles.push(rel);
+      } else if (before && before !== after) {
+        changedFiles.push(rel);
+      } else if (Object.hasOwn(prevHashes, rel) && current.fileHashes[rel]) {
+        if (prevHashes[rel] !== current.fileHashes[rel]) changedFiles.push(rel);
+      } else {
+        gaps.add('Some files lack a comparable fingerprint.');
+      }
+    }
+    if (baselineComplete) {
+      for (const rel of present) {
+        if (previous.has(rel)) continue;
+        if (git && isGitDeletion(current.gitStatus[rel])) deletedFiles.push(rel);
+        else newDirtyFiles.push(rel);
+      }
+    }
+  }
+
+  if (changedFiles.length > 0) {
+    reasons.push(`Modified since handoff (${changedFiles.length}): ${changedFiles.join(', ')}`);
+  }
+  if (deletedFiles.length > 0) {
+    reasons.push(`Deleted since handoff (${deletedFiles.length}): ${deletedFiles.join(', ')}`);
+  }
+  if (newDirtyFiles.length > 0) {
+    reasons.push(`New dirty files (${newDirtyFiles.length}): ${newDirtyFiles.slice(0, 10).join(', ')}`);
+  }
+
+  const drifted = reasons.length > 0;
+  reasons.push(...gaps);
+  return {
+    ok: true,
+    slot: target.slot,
+    title: target.title,
+    mdPath: target.mdPath,
+    status: drifted ? 'DRIFTED' : gaps.size ? 'PARTIAL' : 'CLEAN',
+    drifted,
+    reasons,
+    changedFiles,
+    deletedFiles,
+    newDirtyFiles,
+  };
+}
+
+/**
+ * Audits a handoff markdown file for token budget, required sections, unfilled
+ * placeholders, and unredacted secrets. Optionally redacts secrets in place
+ * and refreshes drift metadata to match the current workspace.
+ */
+export function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) {
+  const maxTokens = options.maxTokens ?? 1400;
+  const resolved = resolveSlotForPickup(cwd, slotSelector);
+  if (resolved.status !== 'matched') {
+    return { ok: false, resolution: resolved };
+  }
+
+  const target = resolved.slot;
+  const original = fs.readFileSync(target.mdPath, 'utf8');
+  const meta = readMetadata(target.metaPath);
+  const body = redactSecrets(original);
+  const title = redactSecrets(meta?.title);
+  const agent = redactSecrets(meta?.agent);
+  const redaction = redactionSummary(body, title, agent);
+  const secretsFixed = options.fix ? redaction.count : 0;
+  const content = options.fix ? body.text : original;
+
+  if (options.fix && body.count) atomicWriteFile(target.mdPath, body.text);
+  // Repairs must not silently accept changes made since the handoff.
+  if (options.refreshMeta && (options.fix || !redaction.count)) {
+    const snap = collectWorkspaceSnapshot(cwd);
+    const refreshed = {
+      slot: target.slot,
+      title: target.title,
+      agent: redactSecrets(options.agent || 'agent').text,
+      updatedAt: new Date().toISOString(),
+      ...snapshotMetadata(snap),
+      tokensEstimate: estimateTokens(content),
+      secretsRedacted: secretsFixed,
+    };
+    atomicWriteFile(target.metaPath, JSON.stringify(refreshed, null, 2) + '\n');
+  } else if (options.fix && meta && (title.count || agent.count)) {
+    if (title.count) meta.title = title.text;
+    if (agent.count) meta.agent = agent.text;
+    atomicWriteFile(target.metaPath, JSON.stringify(meta, null, 2) + '\n');
+  }
+
+  const tokens = estimateTokens(content);
+  const warnings = [];
+  const errors = [];
+
+  if (redaction.count > 0 && !options.fix) {
+    errors.push(
+      `Detected ${redaction.count} unredacted secret(s) (${redaction.types.join(', ')}). Re-run with --fix to redact.`
+    );
+  }
+
+  if (/<!--\s*Fill in|<!--\s*Confirmed|<!--\s*Approaches|<!--\s*Ordered/i.test(content)) {
+    warnings.push('Contains unfilled template placeholder comments (<!-- ... -->).');
+  }
+
+  const requiredPatterns = [
+    { label: 'Goal', re: /^##\s+.*goal/im },
+    { label: 'Dead Ends', re: /^##\s+.*(?:dead\s*ends?|rejected|do\s*not\s*retry)/im },
+    { label: 'Next Steps', re: /^##\s+.*next\s*step/im },
+  ];
+  for (const req of requiredPatterns) {
+    if (!req.re.test(content)) {
+      warnings.push(`Missing recommended section: "${req.label}"`);
+    }
+  }
+
+  if (tokens > maxTokens) {
+    warnings.push(`Estimated ${tokens} tokens exceeds recommended budget (${maxTokens}). Trim verbose prose.`);
+  }
+
+  return {
+    ok: errors.length === 0,
+    slot: target.slot,
+    mdPath: target.mdPath,
+    tokensEstimate: tokens,
+    maxTokens,
+    secretsFound: redaction.count,
+    secretsFixed,
+    redactedTypes: redaction.types,
+    errors,
+    warnings,
+    content: body.text,
+  };
+}
+
+/**
+ * Archives a completed handoff slot into `.handoff/history/` and removes its
+ * active `.md` and `.meta/*.json` files.
+ */
+export function archiveDoneSlot(cwd = process.cwd(), slotSelector = '') {
+  const resolved = resolveSlotForPickup(cwd, slotSelector);
+  if (resolved.status !== 'matched') {
+    return { ok: false, resolution: resolved };
+  }
+  const target = resolved.slot;
+  const root = path.dirname(path.dirname(target.mdPath));
+  const paths = getHandoffPaths(root, target.slot);
+  const archivedPath = archiveExistingSlot(paths);
+  if (fs.existsSync(paths.mdPath)) fs.unlinkSync(paths.mdPath);
+  if (fs.existsSync(paths.metaPath)) fs.unlinkSync(paths.metaPath);
+  return { ok: true, slot: target.slot, archivedPath };
+}
+
+/**
+ * Copies UTF-8 text (including Chinese/Unicode) cleanly to the OS clipboard
+ * across Windows, macOS, WSL, and Linux without external dependencies.
+ */
+export function copyToClipboard(text) {
+  const payload = String(text ?? '');
+  if (process.platform === 'win32') {
+    const res = spawnSync(
+      'powershell',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t -ErrorAction Stop',
+      ],
+      { input: payload, encoding: 'utf8', windowsHide: true, timeout: 4000 }
+    );
+    return res.status === 0;
+  }
+
+  if (process.platform === 'darwin') {
+    const res = spawnSync('pbcopy', [], { input: payload, encoding: 'utf8', timeout: 3000 });
+    return res.status === 0;
+  }
+
+  // Linux / WSL candidates
+  const candidates = [
+    ['wl-copy', []],
+    ['xclip', ['-selection', 'clipboard']],
+    ['xsel', ['--clipboard', '--input']],
+    ['clip.exe', []],
+  ];
+  for (const [cmd, args] of candidates) {
+    const res = spawnSync(cmd, args, { input: payload, encoding: 'utf8', timeout: 3000 });
+    if (!res.error && res.status === 0) return true;
+  }
+  return false;
+}

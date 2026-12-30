@@ -1,0 +1,47 @@
+{
+  "name": "handoff-skills",
+  "version": "0.1.0",
+  "description": "Zero-dependency cross-agent /handoff and /pickup skill + CLI. Seamlessly transfer session state, dead ends, verified git snapshots, secret redaction, and drift checks across Claude Code, Codex, Cursor, Antigravity, Copilot, OpenCode, and web AI chats.",
+  "type": "module",
+  "license": "MIT",
+  "author": "FuningnaKing",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FuningnaKing/handoff-skills.git"
+  },
+  "homepage": "https://github.com/FuningnaKing/handoff-skills#readme",
+  "bugs": {
+    "url": "https://github.com/FuningnaKing/handoff-skills/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "agent-skills",
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "opencode",
+    "handoff",
+    "skill-md",
+    "context-management"
+  ],
+  "bin": {
+    "handoff-skills": "./bin/handoff-skills.mjs",
+    "handoff": "./bin/handoff-skills.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skills/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-skill-runtime.mjs",
+    "test": "node scripts/sync-skill-runtime.mjs && node --test tests/handoff.test.mjs"
+  }
+}

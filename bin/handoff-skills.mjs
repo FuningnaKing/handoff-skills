@@ -1,0 +1,394 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  archiveDoneSlot,
+  checkHandoffFile,
+  copyToClipboard,
+  createOrUpdateHandoff,
+  listHandoffSlots,
+  readHandoffContent,
+  resolveSlotForPickup,
+  verifyHandoffDrift,
+} from '../src/core.mjs';
+import {
+  inspectInstallations,
+  installSkills,
+  uninstallSkills,
+} from '../src/installer.mjs';
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      if (eq !== -1) {
+        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
+      } else {
+        const key = tok.slice(2);
+        const next = argv[i + 1];
+        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run'].includes(key);
+        // A quoted Markdown list starts with "- " and belongs to this option.
+        const hasValue = boolean ? next === 'false' || next === 'true' : next && !/^-(?!\s)/.test(next);
+        if (hasValue) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (tok.startsWith('-') && tok.length === 2) {
+      const key = tok.slice(1);
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      positional.push(tok);
+    }
+  }
+  return { positional, flags };
+}
+
+function strFlag(flags, ...keys) {
+  for (const k of keys) {
+    if (typeof flags[k] === 'string') return flags[k];
+  }
+  return undefined;
+}
+
+function boolFlag(flags, ...keys) {
+  return keys.some((k) => flags[k] === true || flags[k] === 'true');
+}
+
+function formatAge(updatedMs) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - updatedMs) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function printHelp() {
+  console.log(`handoff-skills — Cross-agent /handoff & /pickup skill + deterministic CLI
+
+Quick Usage:
+  handoff-skills install --global              Install /handoff & /pickup to all detected agents
+  handoff-skills install [--targets claude,codex,antigravity,cursor,copilot,agents,all]
+  handoff-skills snap [slot] [--copy]          Zero-token emergency snapshot + secret redaction
+  handoff-skills list                          List all active handoff slots
+  handoff-skills verify [slot]                 Check if files/branch drifted since handoff
+  handoff-skills check [slot] [--fix] [--refresh-meta] [--copy]
+                                              Validate token budget, sections & secrets
+  handoff-skills read [slot] [--plain]         Print redacted Markdown or chat text
+  handoff-skills copy [slot] [--plain]         Copy redacted Markdown or chat text to the OS clipboard
+  handoff-skills done [slot]                   Archive a finished slot into .handoff/history/
+  handoff-skills doctor                        Inspect detected agents & skill installations
+  handoff-skills uninstall [--global]          Remove installed skills
+
+Common Options:
+  --dir <path>                                Target workspace directory (default: cwd)
+  --title <text>                              Human-readable handoff title
+  --agent <name>                              Source agent label (e.g. claude, codex, antigravity)
+  --goal / --verified / --dead-ends / --next  Populate sections directly via CLI
+  --error-file <file>                         Attach tail of a failing log (auto-redacted)
+  --copy                                      Also copy output to OS clipboard (off by default)
+  --plain                                     Render read/copy for chat without changing the file
+  --refresh-meta                              Reset the verification baseline to the current workspace
+  --json                                      Machine-readable JSON output
+`);
+}
+
+function printAmbiguous(slots) {
+  console.log(`Multiple active handoff slots found (${slots.length}):`);
+  slots.forEach((s, i) => {
+    const br = s.branch ? ` [${s.branch}]` : '';
+    console.log(`  [${i + 1}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
+  });
+  console.log('Pass a slot name or number, e.g.: handoff-skills read 1');
+}
+
+function main() {
+  const [, , rawSub, ...rest] = process.argv;
+  const sub = rawSub || 'snap';
+  if (sub === '-h' || sub === '--help' || sub === 'help') {
+    printHelp();
+    return;
+  }
+
+  const args = parseArgs(rest);
+  const cwd = path.resolve(strFlag(args.flags, 'dir') || process.cwd());
+  const jsonOut = boolFlag(args.flags, 'json');
+
+  switch (sub) {
+    case 'install': {
+      const scope = boolFlag(args.flags, 'global', 'g') ? 'global' : 'local';
+      const targetStr = strFlag(args.flags, 'targets', 'target', 't');
+      const targets = targetStr ? targetStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const res = installSkills({
+        scope,
+        targets,
+        projectDir: cwd,
+        dryRun: boolFlag(args.flags, 'dry-run'),
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`Installed /handoff & /pickup (${scope}${res.dryRun ? ', dry-run' : ''}):`);
+      for (const item of res.installed) {
+        console.log(`  ✓ ${item.label.padEnd(40)} -> ${item.baseDir}`);
+      }
+      console.log('\nNow in any agent session, say "/handoff" before switching and "/pickup" in the new session.');
+      return;
+    }
+
+    case 'uninstall': {
+      const scope = boolFlag(args.flags, 'global', 'g') ? 'global' : 'local';
+      const targetStr = strFlag(args.flags, 'targets', 'target', 't');
+      const targets = targetStr ? targetStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const res = uninstallSkills({ scope, targets, projectDir: cwd });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (res.removed.length === 0) {
+        console.log(`No ${scope} handoff-skills skills found to remove.`);
+      } else {
+        for (const r of res.removed) {
+          console.log(`  Removed [${r.target}/${r.skill}] ${r.path}`);
+        }
+      }
+      return;
+    }
+
+    case 'doctor': {
+      const report = inspectInstallations({ projectDir: cwd });
+      if (jsonOut) {
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.log('Agent Skill Installations:');
+      for (const row of report) {
+        const g = row.globalInstalled ? 'global:YES' : row.detectedGlobal ? 'global:detected' : 'global:-';
+        const l = row.localInstalled ? 'local:YES' : row.detectedLocal ? 'local:detected' : 'local:-';
+        console.log(`  ${row.target.padEnd(12)} | ${g.padEnd(16)} | ${l.padEnd(15)} | ${row.label}`);
+      }
+      return;
+    }
+
+    case 'snap': {
+      const slot = args.positional[0] || strFlag(args.flags, 'slot', 's');
+      const errorFile = strFlag(args.flags, 'error-file');
+      const errorLog = errorFile && fs.existsSync(errorFile) ? fs.readFileSync(errorFile, 'utf8') : '';
+      const res = createOrUpdateHandoff({
+        cwd,
+        slot,
+        title: strFlag(args.flags, 'title'),
+        agent: strFlag(args.flags, 'agent') || 'cli',
+        goal: strFlag(args.flags, 'goal') || '',
+        verified: strFlag(args.flags, 'verified') || '',
+        deadEnds: strFlag(args.flags, 'dead-ends') || '',
+        nextSteps: strFlag(args.flags, 'next') || '',
+        errorLog,
+      });
+      const shouldCopy = boolFlag(args.flags, 'copy');
+      const copied = shouldCopy ? copyToClipboard(res.markdown) : false;
+      if (shouldCopy && !copied) {
+        process.exitCode = 1;
+        if (!jsonOut) console.error('Clipboard write failed. The handoff was saved.');
+      }
+
+      if (jsonOut) {
+        console.log(JSON.stringify({ ...res, copied }, null, 2));
+        return;
+      }
+      console.log(`Handoff saved: ${res.mdPath}`);
+      console.log(`  Slot   : ${res.slot} (~${res.tokensEstimate} tokens)`);
+      if (res.archivedPath) console.log(`  Backup : ${res.archivedPath}`);
+      if (res.secretsRedacted > 0) {
+        console.log(`  Safety : redacted ${res.secretsRedacted} secret(s) (${res.redactedTypes.join(', ')})`);
+      }
+      if (res.excludedAdded) console.log('  Git    : added .handoff/ to .git/info/exclude');
+      if (copied) console.log('  Clip   : copied to clipboard (ready to Ctrl+V into any AI chat)');
+      return;
+    }
+
+    case 'list':
+    case 'ls': {
+      const slots = listHandoffSlots(cwd);
+      if (jsonOut) {
+        console.log(JSON.stringify(slots, null, 2));
+        return;
+      }
+      if (slots.length === 0) {
+        console.log('No active handoff slots in .handoff/.');
+        return;
+      }
+      console.log(`Active handoff slots (${slots.length}):`);
+      slots.forEach((s, i) => {
+        const br = s.branch ? ` [${s.branch}]` : '';
+        console.log(`  [${i + 1}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
+      });
+      return;
+    }
+
+    case 'verify': {
+      const res = verifyHandoffDrift(cwd, args.positional[0]);
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+        process.exit(res.ok ? 0 : 2);
+      }
+      if (!res.ok) {
+        if (res.resolution.status === 'ambiguous') {
+          printAmbiguous(res.resolution.slots);
+          process.exit(2);
+        }
+        console.error(
+          res.resolution.status === 'empty'
+            ? 'No active handoff slots found.'
+            : `Handoff slot not found: ${res.resolution.selector}`
+        );
+        process.exit(1);
+      }
+      console.log(`Slot   : ${res.slot} (${res.mdPath})`);
+      console.log(`Status : ${res.status}`);
+      for (const r of res.reasons) {
+        console.log(`  - ${r}`);
+      }
+      return;
+    }
+
+    case 'check': {
+      const maxTokRaw = strFlag(args.flags, 'max-tokens');
+      const res = checkHandoffFile(cwd, args.positional[0], {
+        fix: boolFlag(args.flags, 'fix'),
+        refreshMeta: boolFlag(args.flags, 'refresh-meta'),
+        maxTokens: maxTokRaw ? Number(maxTokRaw) : 1400,
+        agent: strFlag(args.flags, 'agent') || 'agent',
+      });
+      if (!res.ok && res.resolution) {
+        if (jsonOut) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.resolution.status === 'ambiguous') {
+          printAmbiguous(res.resolution.slots);
+        } else {
+          console.error('No matching handoff slot found.');
+        }
+        process.exit(2);
+      }
+      // SECURITY: Never copy unredacted secrets to the clipboard!
+      const wantCopy = boolFlag(args.flags, 'copy');
+      const blockedCopy = wantCopy && !res.ok;
+      const copied = wantCopy && res.ok ? copyToClipboard(res.content) : false;
+      if (wantCopy && !blockedCopy && !copied) {
+        res.ok = false;
+        res.errors.push('Clipboard write failed.');
+      }
+      process.exitCode = res.ok ? 0 : 1;
+      if (jsonOut) {
+        console.log(JSON.stringify({ ...res, content: undefined, copied, blockedCopy }, null, 2));
+        return;
+      }
+      console.log(`Check [${res.slot}]: ${res.ok ? 'PASS' : 'FAIL'} (~${res.tokensEstimate}/${res.maxTokens} tokens)`);
+      if (res.secretsFixed > 0) {
+        console.log(`  Fixed  : redacted ${res.secretsFixed} secret(s) (${res.redactedTypes.join(', ')})`);
+      }
+      for (const e of res.errors) console.error(`  ERROR  : ${e}`);
+      for (const w of res.warnings) console.warn(`  WARN   : ${w}`);
+      if (blockedCopy) {
+        console.error('  Clip   : REFUSED to copy unredacted content to clipboard (re-run with --fix --copy).');
+      } else if (copied) {
+        console.log('  Clip   : copied sanitized handoff to clipboard');
+      }
+      return;
+    }
+
+    case 'read':
+    case 'copy': {
+      const resolved = resolveSlotForPickup(cwd, args.positional[0]);
+      if (resolved.status !== 'matched') {
+        if (jsonOut) {
+          console.log(JSON.stringify(resolved, null, 2));
+        } else if (resolved.status === 'ambiguous') {
+          printAmbiguous(resolved.slots);
+        } else {
+          console.error(
+            resolved.status === 'empty'
+              ? 'No active handoff slots found.'
+              : `Handoff slot not found: ${resolved.selector}`
+          );
+        }
+        process.exit(2);
+      }
+      const safe = readHandoffContent(resolved.slot.mdPath, boolFlag(args.flags, 'plain'));
+      if (sub === 'copy') {
+        const ok = copyToClipboard(safe.text);
+        if (!ok) process.exitCode = 1;
+        if (jsonOut) {
+          console.log(
+            JSON.stringify({
+              ok,
+              slot: resolved.slot.slot,
+              mdPath: resolved.slot.mdPath,
+              secretsRedacted: safe.count,
+              redactedTypes: safe.types,
+            })
+          );
+        } else {
+          if (safe.count > 0) {
+            console.warn(
+              `Safety: redacted ${safe.count} unredacted secret(s) (${safe.types.join(', ')}) before copying. Run "handoff-skills check ${resolved.slot.slot} --fix" to clean the file on disk too.`
+            );
+          }
+          if (ok) console.log(`Copied "${resolved.slot.slot}" (${resolved.slot.mdPath}) to clipboard as plain UTF-8 text.`);
+          else console.error('Clipboard write failed. Use the read command to view the sanitized text.');
+        }
+        return;
+      }
+      if (jsonOut) {
+        console.log(JSON.stringify({ slot: resolved.slot, content: safe.text }, null, 2));
+      } else {
+        process.stdout.write(safe.text);
+      }
+      return;
+    }
+
+    case 'done':
+    case 'archive': {
+      const res = archiveDoneSlot(cwd, args.positional[0]);
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+        process.exit(res.ok ? 0 : 2);
+      }
+      if (!res.ok) {
+        if (res.resolution.status === 'ambiguous') {
+          printAmbiguous(res.resolution.slots);
+        } else {
+          console.error('No matching handoff slot found to archive.');
+        }
+        process.exit(2);
+      }
+      console.log(`Archived "${res.slot}" -> ${res.archivedPath}`);
+      return;
+    }
+
+    default:
+      console.error(`Unknown subcommand: ${sub}`);
+      printHelp();
+      process.exit(2);
+  }
+}
+
+main();
