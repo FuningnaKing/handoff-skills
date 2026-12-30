@@ -1,58 +1,137 @@
 # handoff-skills
 
 [![CI](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml)
+![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-3c873a)
+![零依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-0-006b54)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-用 **`/handoff`** 把编程进度保存为 Markdown 文件。换个客户端，直接附上文件就能交接。能访问同一工作区时，用 **`/pickup`** 核对变化后继续。两个技能都自带本地 Node.js 脚本，无需安装第三方包。
+换个 AI 或新开聊天，怎么让它知道上次做到哪了？装好后，在 **AI 聊天框** 里说两句话就行。
 
-[English](./README.md)
+1. **现在的对话** → 说「**交接一下**」。AI 会把目标、进度和下一步写进一份交接单，发给你文件链接或路径。
+2. **同一个项目的新对话** → 说「**请按上次的交接单继续**」。新 AI 会读这份文件，先检查项目有没有变化。手头有多个任务时，告诉它要接哪一个。
+
+**[下载 ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [试一次交接](#试一次交接) · [来不及交接怎么办](#常见问题) · [English](./README.md)
+
+## 第一次安装
+
+需要能打开本地项目、支持技能的 AI 编程客户端（如 Codex 或 Claude Code）。先启动它一次，方便安装器找到它。**只用网页版接收交接单？** 跳到[发给网页版 AI](#发给网页版-ai)，接收方不用安装。
+
+1. **装好 Node.js**。从 [Node.js 官网](https://nodejs.org/zh-cn/download) 下载适合系统的 **LTS（长期支持版）**，按默认选项安装。已有 Node.js 18 或更高版本可跳过。
+2. **[下载 handoff-skills ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)**，解压整个压缩包。打开能同时看到 `install.cmd`、`bin` 和 `START-HERE.html` 的文件夹。双击 `START-HERE.html` 可离线查看图文指南。
+3. **安装技能**。见下方对应系统。无需 Git，也不用运行 `npm install`。
+
+**Windows**　右键 ZIP →「全部解压缩」→ 打开解压后的文件夹 → 双击 **`install.cmd`**（可能显示为 `install`）。看到 `Installed /handoff & /pickup (global)` 后，按任意键关闭窗口。
+
+**macOS / Linux，或 Windows 手动安装**　在解压后的文件夹里打开终端。Windows 可在文件夹地址栏输入 `cmd` 并回车，macOS 可在 Finder 中右键文件夹 →「服务」→「新建位于文件夹位置的终端窗口」。粘贴下面这行，按回车。
+
+```bash
+node bin/handoff-skills.mjs install --global --no-overwrite
+```
+
+安装完成后，**完全退出并重新打开 AI 客户端**。打开你平时写代码的项目，安装包文件夹可以关掉了。
+
+## 试一次交接
+
+不用写代码。下面用一个虚构的按钮做演示。`demo` 是这次的任务名。把这三条消息依次发给 AI，前两条发在同一段聊天里。
+
+**① 先给 AI 一件事记住。** 发完等它回复「收到」。
 
 ```text
-Claude Code     /handoff auth-fix
-                已保存 .handoff/auth-fix.md
-                检查通过 · 约 650 tokens
-
-Codex           /pickup auth-fix
-                DRIFTED · 交接后 src/auth.js 有改动
-                继续之前先核对改动
+这是交接演示。按钮现在叫「提交」，下一步讨论要不要改成「保存」。请只回复「收到」，不要改代码。
 ```
 
-## 从源码安装
+**② 在原对话里保存。**
 
-使用 Node.js 18 或更高版本。在源码目录中先预览安装位置，再安装技能。
-
-```bash
-node bin/handoff-skills.mjs install --global --dry-run
-node bin/handoff-skills.mjs install --global
+```text
+交接一下，任务名用 demo。请保存交接单，把文件路径发给我。
 ```
 
-默认安装到 `.agents` 和检测到的智能体目录。用 `--targets claude,codex` 指定目标。仅安装到某个项目时，去掉 `--global` 并加上 `--dir <项目路径>`。每个技能都自带 `scripts/handoff.mjs`。
+等 AI 发回 **`.handoff/demo.md`** 的链接或路径。点开看看，里面应该写着按钮现在叫什么、下一步要讨论什么。没收到路径？先保留原对话，按[常见问题](#常见问题)里的方法找。
 
-如需使用下文中的 `handoff-skills` 短命令，在源码目录执行 `npm link`。也可以直接把短命令替换成 `node /源码路径/handoff-skills/bin/handoff-skills.mjs`。快照、检查和读取命令都在待交接项目目录下运行。
+**③ 在同一个项目里新开对话。**
 
-## 切换智能体
+```text
+请读 demo 的交接单，告诉我上次做到哪了、项目文件有没有变化。先别改代码。
+```
 
-输入 `/handoff auth-fix` 或说「交接一下」。智能体先生成并检查 `.handoff/auth-fix.md`，再给出文件链接或完整路径。默认不贴全文、不写剪贴板、不上传文件。并行任务请用不同的名字。
+新 AI 能说出「现在叫提交，还在考虑改成保存」，并告诉你文件有没有变化，就跑通了。看到 `DRIFTED`，先让它解释哪些文件变了。
 
-- **换到 Gemini 等其他客户端**，把检查过的 `auth-fix.md` 作为附件发过去，加一句「请按交接单继续，先核对当前进度」。只传这一个文件，保留本地的 `.meta/` 和 `history/`。仅凭附件无法核验工作区变化。
-- **共用同一工作区**，在新会话输入 `/pickup auth-fix`。省略任务名时，只有一个任务会直接选中，有多个任务则按名称或编号选择。
-- **需要纯文本**，可以说「把交接单贴出来」，或执行 `handoff-skills read auth-fix --plain`。要写入系统剪贴板，执行 `handoff-skills copy auth-fix --plain`。
+如果 AI 没有调用技能，可以试试 `/handoff demo` 和 `/pickup demo`。在 Codex 中也可以用 `$handoff demo` 和 `$pickup demo` 选择技能。
 
-技能按需触发。如果旧会话已经无法发消息，可执行 `handoff-skills snap rescue`。这条命令不调用模型，只记录工作区快照并生成模板。分享前请补充原对话里的任务背景。
+### 发给网页版 AI
 
-## 常用命令
+请发送方按 AI 返回的路径打开交接单，检查有无隐私或密钥。把交接单文件（上例中的 **`demo.md`**）单独附到 Gemini、ChatGPT 等新对话里，再发这句。
+
+```text
+请按附件里的交接单继续。先概括进度和下一步，缺少哪些项目文件请告诉我。
+```
+
+只发附件不会自动触发接手。网页 AI 仅凭交接单无法核验本地文件。请把 `.meta/` 和 `history/` 留在电脑上。工具默认不上传文件，也不改剪贴板。
+
+## 常见问题
+
+<details>
+<summary><strong>AI 突然没额度了，来不及交接怎么办？</strong></summary>
+
+有交接单就直接让新 AI 读。没有交接单，但新 AI 已经能打开项目？告诉它你在做什么，让它先检查相关文件。
+
+**如果现在用不了 AI，想先记下项目现状**，可以用下面的应急方法。`snap` 就是「记下项目现在的样子」。它在电脑上运行，不消耗 AI 额度。它能列出部分改动过的文件名，没有 Git 也能列出最近保存的文件。它看不到聊天记录或没存盘的编辑，也不会备份代码。
+
+按上面的默认方式装好 Node.js 和技能后，先保存手头的文件，打开**你自己项目的最外层文件夹**，例如平时在 AI 里打开的那个文件夹。安装包可以关掉。
+
+**Windows**　点击文件夹顶部的地址栏，输入 `cmd`，按回车。在弹出的命令提示符里粘贴这一行，再按回车。
+
+```bat
+node "%USERPROFILE%\.agents\skills\handoff\scripts\handoff.mjs" snap rescue
+```
+
+**macOS / Linux**　在项目文件夹中打开终端，粘贴这一行并按回车。
 
 ```bash
-handoff-skills doctor                        # 查看智能体和技能安装路径
-handoff-skills snap auth-fix                 # 保存快照和交接模板
-handoff-skills list                          # 列出活跃任务
-handoff-skills verify auth-fix               # 与交接时的工作区比较
+node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
+```
+
+看到 `Handoff saved` 和项目里的 `.handoff/rescue.md` 路径就成功了。`rescue` 是这份应急记录的名字。重复运行会把同名旧版放进 `.handoff/history/`。
+
+等能用 AI 时，在同一个项目的新对话里补上任务目标。把下面的「排查登录失败」换成自己的任务。
+
+```text
+请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。
+```
+
+用网页版时，请先检查并附上 `rescue.md`，再说明任务目标。遇到 `Cannot find module`，请确认已按本页的默认方式安装技能。
+
+</details>
+
+| 遇到的情况 | 怎么做 |
+| --- | --- |
+| `Install Node.js LTS` 或找不到 `node` | 安装 Node.js LTS，重新打开终端或安装器。运行 `node -v` 应显示 v18 或更高版本。 |
+| 找不到 `bin/handoff-skills.mjs` | 完整解压，确认当前目录里同时有 `bin`、`src`、`skills` 和 `install.cmd`。 |
+| `Existing skill differs` | 已有不同版本的同名技能。先把报错指向的文件夹移到技能目录以外备份，再重试。 |
+| 没看到技能 | 在解压目录运行 `node bin/handoff-skills.mjs doctor`。`global:YES` 表示该位置有两份技能说明和脚本，客户端是否加载请在新会话里试。缺少 Codex 时，在安装命令末尾加 `--targets codex` 重试。 |
+| AI 没发文件路径 | 在原对话里说「请确认交接单已保存，发我完整文件路径」。如果还没保存，试试上面的 `/handoff demo`。 |
+| 新对话找不到交接单 | 确认打开了同一个项目，任务名一致。也可以把文件路径发给它。若换了电脑，请直接附上检查过的交接单。 |
+
+## 进阶用法
+
+- 双击安装与上面的命令都会装到当前用户的 `.agents/skills` 和已检测到的客户端目录。`--no-overwrite` 跳过相同版本，遇到不同版本会停止。**去掉此参数会覆盖同名文件**，更新前先备份。加 `--dry-run` 只预览位置。
+- 指定客户端可加 `--targets claude,codex`。只给一个项目安装时，去掉 `--global` 并加 `--dir "项目路径"`。要卸载某个位置，先备份，再从解压目录运行 `node bin/handoff-skills.mjs uninstall --global --targets codex`。它会删除该位置整个 `handoff` 和 `pickup` 目录，省略 `--targets` 会检查所有位置。
+- 多个任务请用不同的名字。`/pickup` 不带名字时，单个任务会自动选中，有多个时可按名称或编号选择。
+- 下方短命令需要在解压目录运行一次 `npm link`（Windows 用 `npm.cmd link`）。也可将 `handoff-skills` 替换为 `node "解压目录的完整路径/bin/handoff-skills.mjs"`。**在要交接的项目目录里**运行记录、检查和读取命令。
+
+## 命令参考（可选）
+
+```bash
+handoff-skills doctor                        # 检查各位置的技能文件是否齐全
+handoff-skills snap auth-fix                 # 记下项目现状，任务背景留空
+handoff-skills list                          # 列出还没归档的交接单
+handoff-skills verify auth-fix               # 检查交接后哪些文件变了
 handoff-skills check auth-fix                # 检查凭证、章节和预估 token 数
 handoff-skills check auth-fix --fix          # 就地遮盖识别出的凭证
 handoff-skills read auth-fix                 # 查看脱敏后的 Markdown
 handoff-skills read auth-fix --plain         # 预览适合聊天的纯文本
 handoff-skills copy auth-fix --plain         # 把纯文本写入系统剪贴板
 handoff-skills done auth-fix                 # 归档交接单并移除活跃任务
-handoff-skills uninstall --global --targets codex
 ```
 
 ### 如何看核验结果

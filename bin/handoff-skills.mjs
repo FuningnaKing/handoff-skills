@@ -33,7 +33,7 @@ function parseArgs(argv) {
       } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
-        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run'].includes(key);
+        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite'].includes(key);
         // A quoted Markdown list starts with "- " and belongs to this option.
         const hasValue = boolean ? next === 'false' || next === 'true' : next && !/^-(?!\s)/.test(next);
         if (hasValue) {
@@ -84,7 +84,8 @@ function printHelp() {
   console.log(`handoff-skills — Cross-agent /handoff & /pickup skill + deterministic CLI
 
 Quick Usage:
-  handoff-skills install --global              Install /handoff & /pickup to all detected agents
+  handoff-skills install --global --no-overwrite
+                                              Install for this user, keeping existing skills safe
   handoff-skills install [--targets claude,codex,antigravity,cursor,copilot,agents,all]
   handoff-skills snap [slot] [--copy]          Zero-token emergency snapshot + secret redaction
   handoff-skills list                          List all active handoff slots
@@ -98,6 +99,8 @@ Quick Usage:
   handoff-skills uninstall [--global]          Remove installed skills
 
 Common Options:
+  --dry-run                                   Preview installation destinations without writing
+  --no-overwrite                              Skip identical skills and stop on conflicts (install)
   --dir <path>                                Target workspace directory (default: cwd)
   --title <text>                              Human-readable handoff title
   --agent <name>                              Source agent label (e.g. claude, codex, antigravity)
@@ -136,21 +139,35 @@ function main() {
       const scope = boolFlag(args.flags, 'global', 'g') ? 'global' : 'local';
       const targetStr = strFlag(args.flags, 'targets', 'target', 't');
       const targets = targetStr ? targetStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
-      const res = installSkills({
-        scope,
-        targets,
-        projectDir: cwd,
-        dryRun: boolFlag(args.flags, 'dry-run'),
-      });
+      let res;
+      try {
+        res = installSkills({
+          scope,
+          targets,
+          projectDir: cwd,
+          dryRun: boolFlag(args.flags, 'dry-run'),
+          noOverwrite: boolFlag(args.flags, 'no-overwrite'),
+        });
+      } catch (err) {
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: err.message }));
+        else console.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
         return;
       }
-      console.log(`Installed /handoff & /pickup (${scope}${res.dryRun ? ', dry-run' : ''}):`);
+      console.log(res.dryRun
+        ? `Preview only (${scope}). No files changed.`
+        : `Installed /handoff & /pickup (${scope}):`);
       for (const item of res.installed) {
-        console.log(`  ✓ ${item.label.padEnd(40)} -> ${item.baseDir}`);
+        console.log(`  ${item.label.padEnd(40)} -> ${item.baseDir}`);
       }
-      console.log('\nNow in any agent session, say "/handoff" before switching and "/pickup" in the new session.');
+      if (!res.dryRun) {
+        console.log('\nRestart your coding app and open your project.');
+        console.log('In chat, ask for /handoff demo. In a new chat in the same project, ask for /pickup demo.');
+      }
       return;
     }
 
@@ -179,7 +196,7 @@ function main() {
         console.log(JSON.stringify(report, null, 2));
         return;
       }
-      console.log('Agent Skill Installations:');
+      console.log('YES = both skills and their scripts are present. Detected folders alone do not confirm loading.');
       for (const row of report) {
         const g = row.globalInstalled ? 'global:YES' : row.detectedGlobal ? 'global:detected' : 'global:-';
         const l = row.localInstalled ? 'local:YES' : row.detectedLocal ? 'local:detected' : 'local:-';

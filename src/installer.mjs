@@ -8,6 +8,20 @@ const __dirname = path.dirname(__filename);
 export const PKG_ROOT = path.resolve(__dirname, '..');
 export const SKILLS_SOURCE_DIR = path.join(PKG_ROOT, 'skills');
 export const SKILL_NAMES = ['handoff', 'pickup'];
+const SKILL_FILES = ['SKILL.md', path.join('scripts', 'handoff.mjs')];
+
+function hasSkillFiles(dir) {
+  return SKILL_FILES.every((name) => {
+    const stat = fs.statSync(path.join(dir, name), { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size > 0;
+  });
+}
+
+function sameSkill(src, dest) {
+  // A Git checkout on Windows can use CRLF while GitHub ZIPs use LF.
+  const read = (dir, name) => fs.readFileSync(path.join(dir, name), 'utf8').replace(/\r\n/g, '\n');
+  return hasSkillFiles(dest) && SKILL_FILES.every((name) => read(src, name) === read(dest, name));
+}
 
 export function getTargetSpecs(homeDir = os.homedir(), projectDir = process.cwd()) {
   return {
@@ -56,15 +70,15 @@ export function getTargetSpecs(homeDir = os.homedir(), projectDir = process.cwd(
   };
 }
 
-function copyDirRecursive(src, dest) {
-  fs.mkdirSync(dest, { recursive: true });
+function copyDirRecursive(src, dest, noOverwrite) {
+  fs.mkdirSync(dest, { recursive: !noOverwrite });
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
     const s = path.join(src, ent.name);
     const d = path.join(dest, ent.name);
     if (ent.isDirectory()) {
-      copyDirRecursive(s, d);
+      copyDirRecursive(s, d, noOverwrite);
     } else if (ent.isFile()) {
-      fs.copyFileSync(s, d);
+      fs.copyFileSync(s, d, noOverwrite ? fs.constants.COPYFILE_EXCL : 0);
     }
   }
 }
@@ -104,19 +118,29 @@ export function installSkills({
   homeDir = os.homedir(),
   projectDir = process.cwd(),
   dryRun = false,
+  noOverwrite = false,
 } = {}) {
   const specs = getTargetSpecs(homeDir, projectDir);
   const chosen = resolveTargets({ scope, targets, homeDir, projectDir });
   const installed = [];
+  const pending = [];
 
+  // Check every destination before writing to any of the detected clients.
   for (const targetKey of chosen) {
     const baseDir = scope === 'global' ? specs[targetKey].globalDir : specs[targetKey].localDir;
     const skillDirs = [];
     for (const skillName of SKILL_NAMES) {
       const srcDir = path.join(SKILLS_SOURCE_DIR, skillName);
       const destDir = path.join(baseDir, skillName);
-      if (!dryRun) {
-        copyDirRecursive(srcDir, destDir);
+      if (!hasSkillFiles(srcDir)) {
+        throw new Error(`Missing skill files in ${srcDir}. Extract the entire ZIP and try again.`);
+      }
+      if (noOverwrite && fs.lstatSync(destDir, { throwIfNoEntry: false })) {
+        if (!sameSkill(srcDir, destDir)) {
+          throw new Error(`Existing skill differs: ${destDir}\nNo files changed. Move this folder to a backup location and retry, or choose another --targets value.`);
+        }
+      } else {
+        pending.push({ srcDir, destDir });
       }
       skillDirs.push(destDir);
     }
@@ -128,6 +152,12 @@ export function installSkills({
     });
   }
 
+  if (!dryRun) {
+    for (const { srcDir, destDir } of pending) {
+      fs.mkdirSync(path.dirname(destDir), { recursive: true });
+      copyDirRecursive(srcDir, destDir, noOverwrite);
+    }
+  }
   return { scope, dryRun, installed };
 }
 
@@ -162,8 +192,8 @@ export function inspectInstallations({ homeDir = os.homedir(), projectDir = proc
   const specs = getTargetSpecs(homeDir, projectDir);
   const report = [];
   for (const [key, spec] of Object.entries(specs)) {
-    const globalInstalled = SKILL_NAMES.every((s) => fs.existsSync(path.join(spec.globalDir, s, 'SKILL.md')));
-    const localInstalled = SKILL_NAMES.every((s) => fs.existsSync(path.join(spec.localDir, s, 'SKILL.md')));
+    const globalInstalled = SKILL_NAMES.every((s) => hasSkillFiles(path.join(spec.globalDir, s)));
+    const localInstalled = SKILL_NAMES.every((s) => hasSkillFiles(path.join(spec.localDir, s)));
     report.push({
       target: key,
       label: spec.label,

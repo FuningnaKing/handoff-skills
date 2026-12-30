@@ -1,58 +1,145 @@
 # handoff-skills
 
 [![CI](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml)
+![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-3c873a)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0-006b54)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-Save a coding session as a Markdown file with **`/handoff`**. Attach it in another chat, or run **`/pickup`** in the same workspace to see what changed and where to resume. The skills use a local Node.js CLI with no package dependencies.
+Start a new chat or switch coding agents without explaining your task all over again. Once installed, send two messages in **your coding app’s chat**.
 
-[中文文档](./README.zh-CN.md)
+1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress and next steps to a file and gives you a link or path.
+2. **New chat, same project** → “Please continue from the handoff.” The next agent reads the file and checks for project changes. If you have several tasks, name the one you want.
+
+**[Download ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [Try it](#try-your-first-handoff) · [Chat unavailable?](#troubleshooting) · [中文新手指南](./README.zh-CN.md)
+
+## First install
+
+Open a coding app that supports local skills, such as Codex or Claude Code, at least once so the installer can find it. **Receiving a note in a web chat?** Skip to [sharing a file](#share-a-file-with-a-web-chat). The recipient needs no installation.
+
+1. **Install [Node.js LTS](https://nodejs.org/en/download)** using the default options. Skip this if you already have Node.js 18 or later.
+2. **[Download the ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** and extract the whole archive. Open the folder containing `install.cmd`, `bin` and `START-HERE.html` (an offline guide in Chinese).
+3. **Install the skills** for your system below. No Git or `npm install` required.
+
+**Windows**
+
+Right-click the ZIP → **Extract All** → open the extracted folder → double-click **`install.cmd`** (may appear as `install`). Look for `Installed /handoff & /pickup (global)`, then press any key to close the window.
+
+**macOS / Linux (or manual Windows install)**
+
+Open a terminal in the extracted folder. On macOS, right-click the folder in Finder → Services → New Terminal at Folder. On Windows, type `cmd` in the folder address bar and press Enter. Paste this line and press Enter.
+
+```bash
+node bin/handoff-skills.mjs install --global --no-overwrite
+```
+
+**Quit and reopen your coding app**, then open the project you actually want to work on. You can close the installer folder.
+
+## Try your first handoff
+
+Try this with an imaginary button. The task is called `demo`. Send the first two messages in the same chat.
+
+**1. Give the agent something to remember.** Wait for “Got it.”
 
 ```text
-Claude Code     /handoff auth-fix
-                Saved .handoff/auth-fix.md
-                Check passed · ~650 tokens
-
-Codex           /pickup auth-fix
-                DRIFTED — src/auth.js changed since the handoff
-                Review the edit before continuing
+This is a handoff demo. The button currently says “Submit”. Next we’ll discuss changing it to “Save”. Just reply “Got it” and leave the code unchanged.
 ```
 
-## Install from source
+**2. Save the task in that chat.**
 
-With Node.js 18+ in this checkout, preview the destinations and install the skills.
-
-```bash
-node bin/handoff-skills.mjs install --global --dry-run
-node bin/handoff-skills.mjs install --global
+```text
+Save a handoff for this task under the name demo. Give me the file path.
 ```
 
-The installer includes `.agents` and detected agent directories by default. Use `--targets claude,codex` to choose specific targets, or omit `--global` and pass `--dir <project>` for a project install. Each skill includes its own `scripts/handoff.mjs`.
+Wait for a link or path to **`.handoff/demo.md`** in your project. Open it and look for the current button label and the pending decision. If you don’t get a path, keep this chat open and see [troubleshooting](#troubleshooting).
 
-To use the short `handoff-skills` command below, run `npm link` from this checkout. Alternatively, replace `handoff-skills` with `node /path/to/handoff-skills/bin/handoff-skills.mjs`. Run workspace commands in the project you want to hand off.
+**3. Open a new chat in the same project.**
 
-## Switch agents
+```text
+Pick up the demo handoff. Tell me where we left off and whether any project files changed. Leave the code alone for now.
+```
 
-Ask for `/handoff auth-fix`. The agent writes and checks `.handoff/auth-fix.md`, then returns a file link or full path. By default, the note stays off the chat and clipboard and nothing is uploaded. Use a different slot for each parallel task.
+It worked if the new agent knows the button says “Submit”, remembers that “Save” is still under discussion and reports the file check. If you see `DRIFTED`, ask what changed before continuing.
 
-- **Another client, such as Gemini.** Attach just the reviewed `auth-fix.md` file and ask the agent to resume from it. Keep `.meta/` and `history/` local. The attachment alone cannot verify workspace changes.
-- **Same workspace.** Ask for `/pickup auth-fix`. Without a name, a single slot is selected automatically. With multiple slots, choose a name or number.
-- **Plain text.** Ask to see the note in chat or run `handoff-skills read auth-fix --plain`. To write to the system clipboard, run `handoff-skills copy auth-fix --plain`.
+If your agent didn’t use the skills, try `/handoff demo` and `/pickup demo`. In Codex you can select them with `$handoff demo` and `$pickup demo`.
 
-The skills run on request. If the previous session is unavailable, run `handoff-skills snap rescue`. It captures workspace facts without a model call. Fill in the missing task context before sharing.
+### Share a file with a web chat
 
-## CLI
+Open the file at the path the agent gave you and check for private details or secrets. Attach only the note (**`demo.md`** in this example) in Gemini, ChatGPT or another chat. Send this message with it.
+
+```text
+Please resume from the attached handoff. Summarize the progress and next step first, then tell me which project files you need.
+```
+
+A file alone cannot trigger pickup or verify changes on your computer. Keep `.meta/` and `history/` local. The tool leaves your clipboard untouched and uploads nothing by default.
+
+## Troubleshooting
+
+<details>
+<summary><strong>What if I hit a chat limit before saving a handoff?</strong></summary>
+
+Already have a note? Ask the new agent to read it. If you have no note but another agent can open the project, tell it your goal and ask it to inspect the relevant files.
+
+**If you can’t reach an agent and want to record the project now**, use the steps below. The `snap` command records local project details without calling an AI. It can list some changed files or, outside Git, recently saved files. It can’t recover chat history or unsaved edits, and it doesn’t back up your code.
+
+These steps assume you installed Node.js and the skills using the defaults above. Save your edits and open **your own project folder**, the one you normally open in your coding app. You can close the installer folder.
+
+**Windows**
+
+Type `cmd` in the folder’s address bar and press Enter. Paste this line in Command Prompt and press Enter.
+
+```bat
+node "%USERPROFILE%\.agents\skills\handoff\scripts\handoff.mjs" snap rescue
+```
+
+**macOS / Linux**
+
+Open a terminal in your project folder. Paste this line and press Enter.
 
 ```bash
-handoff-skills doctor                        # Show detected agents and skill paths
-handoff-skills snap auth-fix                 # Save a local snapshot and note template
-handoff-skills list                          # List active slots
-handoff-skills verify auth-fix               # Compare against the saved workspace
+node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
+```
+
+Look for `Handoff saved` and the path to `.handoff/rescue.md` in your project. The note is named `rescue`. Repeating this command archives the previous note of that name in `.handoff/history/`.
+
+When an agent is available, open the same project in a new chat. Replace the login issue in this example with your own goal.
+
+```text
+Read .handoff/rescue.md. I’m investigating a failed login. Check the relevant files and suggest what to do next. Leave the code alone for now.
+```
+
+For web chat, review and attach `rescue.md` and explain the task. If you see `Cannot find module` when running the command, check that you used the default installation above.
+
+</details>
+
+| What you see | What to do |
+| --- | --- |
+| `Install Node.js LTS` or `node` not found | Install Node.js LTS and reopen the terminal or launcher. `node -v` should print v18 or later. |
+| Cannot find `bin/handoff-skills.mjs` | Extract the whole archive and open the folder containing `bin`, `src`, `skills` and `install.cmd`. |
+| `Existing skill differs` | Move the folder named in the error outside your skills directory as a backup, then retry. |
+| Skill missing | Run `node bin/handoff-skills.mjs doctor` in the extracted folder. `global:YES` confirms both skill files and scripts are present. Check loading in a new chat. If Codex was missed, append `--targets codex` to the install command. |
+| No file path in the reply | In the original chat, ask “Please confirm the handoff was saved and give me its full path.” If it hasn’t been saved, try `/handoff demo`. |
+| New chat can’t find the note | Check the task name and project folder or give the agent the full file path. On a different computer, attach the reviewed note. |
+
+## More options
+
+- The launcher and command above install into your user’s `.agents/skills` and detected clients. `--no-overwrite` skips matching skills and stops on conflicts. **Omitting it overwrites matching files** so back up any edits before updating. Add `--dry-run` for a preview only.
+- Choose clients with `--targets claude,codex`. For one project, omit `--global` and add `--dir "/path/to/project"`. To remove a specific installation, back it up first, then run `node bin/handoff-skills.mjs uninstall --global --targets codex` from the extracted folder. This deletes the entire `handoff` and `pickup` directories at that location. Omitting `--targets` checks all locations.
+- Use a different name for each task. `/pickup` without a name selects a single task or offers a choice by name or number.
+- To enable the short commands below, run `npm link` (`npm.cmd link` on Windows) once in the extracted folder. Or replace `handoff-skills` with `node "/full/path/to/bin/handoff-skills.mjs"`. Run the commands that record, check or read a note **in your own project folder**.
+
+## Optional command reference
+
+```bash
+handoff-skills doctor                        # Check which locations contain both skills
+handoff-skills snap auth-fix                 # Record project details, leaving task context blank
+handoff-skills list                          # List active handoffs
+handoff-skills verify auth-fix               # Check for changes since the handoff
 handoff-skills check auth-fix                # Audit secrets, sections and token budget
 handoff-skills check auth-fix --fix          # Mask detected secrets in place
 handoff-skills read auth-fix                 # Print redacted Markdown
 handoff-skills read auth-fix --plain         # Preview the plain-text copy block
 handoff-skills copy auth-fix --plain         # Write chat text to the clipboard
 handoff-skills done auth-fix                 # Archive the note and remove the active slot
-handoff-skills uninstall --global --targets codex
 ```
 
 ### Verification

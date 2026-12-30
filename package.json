@@ -30,6 +30,8 @@
     "handoff": "./bin/handoff-skills.mjs"
   },
   "files": [
+    "START-HERE.html",
+    "install.cmd",
     "bin/",
     "src/",
     "skills/",

@@ -772,6 +772,95 @@ test('an empty baseline detects additions, legacy partial lists only prove chang
   assert.equal(verifyHandoffDrift(cwd).status, 'DRIFTED');
 });
 
+test('install preview lists locations without claiming success or writing files', (t) => {
+  const cwd = workspace(t);
+  const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const preview = execFileSync(process.execPath, [cli, 'install', '--dry-run', '--no-overwrite'], {
+    cwd, encoding: 'utf8', windowsHide: true,
+  });
+  assert.match(preview, /Preview only/);
+  assert.match(preview, /\.agents/);
+  assert.doesNotMatch(preview, /Installed|Restart|\/pickup demo/);
+  assert.deepEqual(fs.readdirSync(cwd), []);
+});
+
+test('protected install skips identical files and preflights every target before writing', (t) => {
+  const homeDir = workspace(t);
+  const options = { scope: 'global', homeDir, noOverwrite: true };
+  fs.mkdirSync(path.join(homeDir, '.codex'));
+  installSkills(options);
+  const codex = path.join(homeDir, '.codex', 'skills');
+  const note = path.join(codex, 'pickup', 'SKILL.md');
+  const crlf = fs.readFileSync(note, 'utf8').replace(/\r?\n/g, '\r\n');
+  fs.writeFileSync(note, crlf);
+  fs.utimesSync(note, 100, 100);
+  installSkills(options);
+  assert.equal(fs.statSync(note).mtimeMs, 100000);
+  assert.equal(fs.readFileSync(note, 'utf8'), crlf);
+
+  const runtime = path.join(codex, 'pickup', 'scripts', 'handoff.mjs');
+  fs.writeFileSync(runtime, 'custom script');
+  fs.mkdirSync(path.join(homeDir, '.claude'));
+  assert.throws(() => installSkills(options), /Existing skill differs: .*pickup/);
+  assert.equal(fs.existsSync(path.join(homeDir, '.claude', 'skills')), false);
+  assert.equal(fs.readFileSync(runtime, 'utf8'), 'custom script');
+});
+
+test('doctor requires both skill definitions and both nonempty runtimes', (t) => {
+  const homeDir = workspace(t);
+  const projectDir = workspace(t);
+  const options = { homeDir, projectDir, targets: ['agents'] };
+  const report = () => inspectInstallations(options).find(row => row.target === 'agents');
+  installSkills(options);
+  installSkills({ ...options, scope: 'global' });
+  assert.equal(report().globalInstalled, true);
+  assert.equal(report().localInstalled, true);
+  fs.unlinkSync(path.join(report().globalDir, 'handoff', 'scripts', 'handoff.mjs'));
+  fs.writeFileSync(path.join(report().localDir, 'pickup', 'SKILL.md'), '');
+  assert.equal(report().globalInstalled, false);
+  assert.equal(report().localInstalled, false);
+});
+
+test('Windows launcher handles incomplete extraction, missing Node, spaces and conflicts',
+  { skip: process.platform !== 'win32' }, (t) => {
+    const root = workspace(t);
+    const home = path.join(root, 'test home');
+    const cwd = path.join(root, '交接 demo');
+    const src = fileURLToPath(new URL('../', import.meta.url));
+    fs.mkdirSync(home);
+    fs.mkdirSync(cwd);
+    fs.copyFileSync(path.join(src, 'install.cmd'), path.join(cwd, 'install.cmd'));
+    const env = { ...process.env, HOME: home, USERPROFILE: home };
+    const options = { cwd, windowsHide: true, encoding: 'utf8', input: '\r\n', timeout: 15000 };
+    assert.equal(execFileSync(process.execPath, ['-p', 'require("node:os").homedir()'],
+      { ...options, env }).trim(), home);
+    const run = (vars = env) => spawnSync('cmd.exe', ['/d', '/c', 'install.cmd'], { ...options, env: vars });
+    const incomplete = run();
+    assert.equal(incomplete.status, 1);
+    assert.match(incomplete.stdout, /Extract the entire ZIP/);
+    for (const item of ['bin', 'src', 'skills']) {
+      fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
+    }
+    const noNode = { ...env };
+    for (const key of Object.keys(noNode)) {
+      if (key.toLowerCase() === 'path') noNode[key] = path.join(env.SystemRoot, 'System32');
+    }
+    const missing = run(noNode);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stdout, /Install Node.js LTS/);
+    assert.deepEqual(fs.readdirSync(home), []);
+    const success = run();
+    assert.equal(success.status, 0, success.stderr);
+    assert.equal(success.stderr, '');
+    assert.match(success.stdout, /Installed .*\(global\)/);
+    const skill = path.join(home, '.agents', 'skills', 'pickup', 'SKILL.md');
+    fs.writeFileSync(skill, 'user version');
+    const conflict = run();
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /Existing skill differs/);
+    assert.equal(fs.readFileSync(skill, 'utf8'), 'user version');
+  });
+
 test('cross-agent installer: auto-detects agents, installs self-contained runtime, uninstalls cleanly', () => {
   const fakeHome = makeTempDir('handoff-home-');
   const fakeProj = makeTempDir('handoff-proj-');

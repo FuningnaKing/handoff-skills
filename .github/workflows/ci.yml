@@ -28,8 +28,10 @@ jobs:
           package-manager-cache: false
       - run: npm test
         shell: bash
-      - name: Check generated skill scripts are up to date
+      - name: Check generated skill scripts, whitespace and package manifest
         if: matrix.os == 'ubuntu-latest' && matrix.node == 24
         run: |
           git ls-files --error-unmatch -- skills/handoff/scripts/handoff.mjs skills/pickup/scripts/handoff.mjs
           git diff --exit-code -- skills/
+          git diff --check
+          npm pack --dry-run > /dev/null
