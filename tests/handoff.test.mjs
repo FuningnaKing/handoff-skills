@@ -842,8 +842,20 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     assert.equal(execFileSync(process.execPath, ['-p', 'require("node:os").homedir()'],
       { ...options, env }).trim(), home);
     const run = (vars = env) => {
-      const result = spawnSync('cmd.exe', ['/d', '/c', '.\\install.cmd'], { ...options, env: vars });
-      assert.ifError(result.error);
+      // Cold PowerShell + WPF startup can exceed 15s on hosted Windows runners.
+      const action = vars.HANDOFF_TEST_ACTION;
+      const timeout = action ? 90_000 : options.timeout;
+      const start = Date.now();
+      const result = spawnSync('cmd.exe', ['/d', '/c', '.\\install.cmd'], { ...options, env: vars, timeout });
+      const elapsed = Date.now() - start;
+      if (action) t.diagnostic(`Windows installer (${action}): ${elapsed}ms`);
+      if (result.error) {
+        throw new Error([
+          `install.cmd (${action || 'prerequisites'}) failed after ${elapsed}ms (limit ${timeout}ms)`,
+          result.error.message, `status=${result.status} signal=${result.signal}`,
+          result.stdout, result.stderr,
+        ].join('\n'), { cause: result.error });
+      }
       return result;
     };
     const incomplete = run();
