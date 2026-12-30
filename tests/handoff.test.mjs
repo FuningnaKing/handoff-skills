@@ -821,7 +821,7 @@ test('doctor requires both skill definitions and both nonempty runtimes', (t) =>
   assert.equal(report().localInstalled, false);
 });
 
-test('Windows launcher handles incomplete extraction, missing Node, spaces and conflicts',
+test('Windows installer checks prerequisites, honors selections and protects existing skills',
   { skip: process.platform !== 'win32' }, (t) => {
     const root = workspace(t);
     const home = path.join(root, 'test home');
@@ -835,6 +835,7 @@ test('Windows launcher handles incomplete extraction, missing Node, spaces and c
     const system32 = path.join(process.env.SystemRoot, 'System32');
     const env = {
       HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot,
+      WINDIR: process.env.SystemRoot, TEMP: root, TMP: root, HANDOFF_TEST_HOME: home,
       PATH: [path.dirname(process.execPath), system32].join(path.delimiter),
     };
     const options = { cwd, windowsHide: true, encoding: 'utf8', input: '\r\n', timeout: 15000 };
@@ -855,15 +856,28 @@ test('Windows launcher handles incomplete extraction, missing Node, spaces and c
     assert.equal(missing.status, 1);
     assert.match(missing.stdout, /Install Node.js LTS/);
     assert.deepEqual(fs.readdirSync(home), []);
-    const success = run();
-    assert.equal(success.status, 0, success.stdout + success.stderr);
-    assert.equal(success.stderr, '');
-    assert.match(success.stdout, /Installed .*\(global\)/);
-    const skill = path.join(home, '.agents', 'skills', 'pickup', 'SKILL.md');
+    // Drive the actual WPF controls without showing a modal window on CI.
+    const entry = path.join(cwd, 'src', 'install-windows.ps1');
+    fs.renameSync(entry, path.join(cwd, 'src', 'actual-installer.ps1'));
+    fs.copyFileSync(path.join(src, 'tests', 'windows-installer.ps1'), entry);
+    const exercise = (action, expected) => {
+      const result = run({ ...env, HANDOFF_TEST_ACTION: action });
+      assert.equal(result.status, 0, action + '\n' + result.stdout + result.stderr);
+      const report = inspectInstallations({ homeDir: home, projectDir: cwd });
+      for (const item of report) {
+        assert.equal(fs.existsSync(item.globalDir), expected.includes(item.target), item.target);
+        assert.equal(item.globalInstalled, expected.includes(item.target), item.target);
+      }
+    };
+    exercise('cancel', []);
+    for (const app of ['.claude', '.codex']) fs.mkdirSync(path.join(home, app));
+    exercise('single', ['codex']);
+    const skill = path.join(home, '.codex', 'skills', 'pickup', 'SKILL.md');
+    const modified = fs.statSync(skill).mtimeMs;
+    exercise('multiple', ['codex', 'cursor', 'agents']);
+    assert.equal(fs.statSync(skill).mtimeMs, modified);
     fs.writeFileSync(skill, 'user version');
-    const conflict = run();
-    assert.equal(conflict.status, 1);
-    assert.match(conflict.stderr, /Existing skill differs/);
+    exercise('retry', ['claude', 'codex', 'cursor', 'agents']);
     assert.equal(fs.readFileSync(skill, 'utf8'), 'user version');
   });
 

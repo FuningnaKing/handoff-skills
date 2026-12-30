@@ -22,7 +22,11 @@ Open a coding app that supports local skills, such as Codex or Claude Code, at l
 
 **Windows**
 
-Right-click the ZIP → **Extract All** → open the extracted folder → double-click **`install.cmd`** (may appear as `install`). Look for `Installed /handoff & /pickup (global)`, then press any key to close the window.
+1. Double-click **`install.cmd`** (it may appear as `install`) to open setup.
+2. **Choose your AI apps.** Detected apps start checked. You can also select an undetected app. For Codex alone, click **Clear**, then check **OpenAI Codex**.
+3. Click **Install**, then **Done**. Setup writes only to checked locations. Unchecking a location leaves existing skills in place.
+
+The shared folder is optional and unchecked by default. Select it for OpenCode or apps that read skills from `.agents/skills`.
 
 **macOS / Linux (or manual Windows install)**
 
@@ -31,6 +35,8 @@ Open a terminal in the extracted folder. On macOS, right-click the folder in Fin
 ```bash
 node bin/handoff-skills.mjs install --global --no-overwrite
 ```
+
+The terminal command installs to the shared folder and all detected apps. For Codex alone, append `--targets codex`.
 
 **Quit and reopen your coding app**, then open the project you actually want to work on. You can close the installer folder.
 
@@ -81,14 +87,14 @@ Already have a note? Ask the new agent to read it. If you have no note but anoth
 
 **If you can’t reach an agent and want to record the project now**, use the steps below. The `snap` command records local project details without calling an AI. It can list some changed files or, outside Git, recently saved files. It can’t recover chat history or unsaved edits, and it doesn’t back up your code.
 
-These steps assume you installed Node.js and the skills using the defaults above. Save your edits and open **your own project folder**, the one you normally open in your coding app. You can close the installer folder.
+These steps require Node.js and the installed skills. Save your edits and open **your own project folder**, the one you normally open in your coding app. You can close the installer folder.
 
 **Windows**
 
-Type `cmd` in the folder’s address bar and press Enter. Paste this line in Command Prompt and press Enter.
+Type `cmd` in the folder’s address bar and press Enter. The example below assumes you selected **OpenAI Codex**. For another app, replace `.codex` with the matching folder in [Skill locations](#skill-locations), such as `.claude` or `.gemini\config`. Paste the command in Command Prompt and press Enter.
 
 ```bat
-node "%USERPROFILE%\.agents\skills\handoff\scripts\handoff.mjs" snap rescue
+node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue
 ```
 
 **macOS / Linux**
@@ -107,7 +113,7 @@ When an agent is available, open the same project in a new chat. Replace the log
 Read .handoff/rescue.md. I’m investigating a failed login. Check the relevant files and suggest what to do next. Leave the code alone for now.
 ```
 
-For web chat, review and attach `rescue.md` and explain the task. If you see `Cannot find module` when running the command, check that you used the default installation above.
+For web chat, review and attach `rescue.md` and explain the task. If you see `Cannot find module` when running the command, check that the path matches your installation.
 
 </details>
 
@@ -115,14 +121,14 @@ For web chat, review and attach `rescue.md` and explain the task. If you see `Ca
 | --- | --- |
 | `Install Node.js LTS` or `node` not found | Install Node.js LTS and reopen the terminal or launcher. `node -v` should print v18 or later. |
 | Cannot find `bin/handoff-skills.mjs` | Extract the whole archive and open the folder containing `bin`, `src`, `skills` and `install.cmd`. |
-| `Existing skill differs` | Move the folder named in the error outside your skills directory as a backup, then retry. |
+| `Existing skill differs` | Uncheck that location to install to the other apps. To update it, move the folder named in the error outside your skills directory as a backup, then retry. |
 | Skill missing | Run `node bin/handoff-skills.mjs doctor` in the extracted folder. `global:YES` confirms both skill files and scripts are present. Check loading in a new chat. If Codex was missed, append `--targets codex` to the install command. |
 | No file path in the reply | In the original chat, ask “Please confirm the handoff was saved and give me its full path.” If it hasn’t been saved, try `/handoff demo`. |
 | New chat can’t find the note | Check the task name and project folder or give the agent the full file path. On a different computer, attach the reviewed note. |
 
 ## More options
 
-- The launcher and command above install into your user’s `.agents/skills` and detected clients. `--no-overwrite` skips matching skills and stops on conflicts. **Omitting it overwrites matching files** so back up any edits before updating. Add `--dry-run` for a preview only.
+- Windows setup uses only checked locations. Running `install --global` without `--targets` installs into your user’s `.agents/skills` and detected clients. `--no-overwrite` skips matching skills and stops on conflicts. **Omitting it overwrites matching files** so back up any edits before updating. Add `--dry-run` for a preview only.
 - Choose clients with `--targets claude,codex`. For one project, omit `--global` and add `--dir "/path/to/project"`. To remove a specific installation, back it up first, then run `node bin/handoff-skills.mjs uninstall --global --targets codex` from the extracted folder. This deletes the entire `handoff` and `pickup` directories at that location. Omitting `--targets` checks all locations.
 - Use a different name for each task. `/pickup` without a name selects a single task or offers a choice by name or number.
 - To enable the short commands below, run `npm link` (`npm.cmd link` on Windows) once in the extracted folder. Or replace `handoff-skills` with `node "/full/path/to/bin/handoff-skills.mjs"`. Run the commands that record, check or read a note **in your own project folder**.

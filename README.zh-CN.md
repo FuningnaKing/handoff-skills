@@ -20,13 +20,21 @@
 2. **[下载 handoff-skills ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)**，解压整个压缩包。打开能同时看到 `install.cmd`、`bin` 和 `START-HERE.html` 的文件夹。双击 `START-HERE.html` 可离线查看图文指南。
 3. **安装技能**。见下方对应系统。无需 Git，也不用运行 `npm install`。
 
-**Windows**　右键 ZIP →「全部解压缩」→ 打开解压后的文件夹 → 双击 **`install.cmd`**（可能显示为 `install`）。看到 `Installed /handoff & /pickup (global)` 后，按任意键关闭窗口。
+**Windows**
+
+1. 双击 **`install.cmd`**（可能显示为 `install`），打开安装窗口。
+2. **勾选你用的 AI 客户端**。检测到的客户端会预先勾选，未检测到的也能手动选。比如只用 Codex，就点「清空」，再勾选「OpenAI Codex」。
+3. 点「安装」，看到「安装完成」后点「完成」。只会写入勾选的位置。取消勾选不会卸载已有技能。
+
+「共享目录」默认不勾选。如果你用 OpenCode，或需要让多个客户端从 `.agents/skills` 读取技能，可以勾选它。
 
 **macOS / Linux，或 Windows 手动安装**　在解压后的文件夹里打开终端。Windows 可在文件夹地址栏输入 `cmd` 并回车，macOS 可在 Finder 中右键文件夹 →「服务」→「新建位于文件夹位置的终端窗口」。粘贴下面这行，按回车。
 
 ```bash
 node bin/handoff-skills.mjs install --global --no-overwrite
 ```
+
+上面的终端命令会安装到共享目录和所有检测到的客户端。只想装到 Codex，在末尾加 `--targets codex`。
 
 安装完成后，**完全退出并重新打开 AI 客户端**。打开你平时写代码的项目，安装包文件夹可以关掉了。
 
@@ -77,12 +85,12 @@ node bin/handoff-skills.mjs install --global --no-overwrite
 
 **如果现在用不了 AI，想先记下项目现状**，可以用下面的应急方法。`snap` 就是「记下项目现在的样子」。它在电脑上运行，不消耗 AI 额度。它能列出部分改动过的文件名，没有 Git 也能列出最近保存的文件。它看不到聊天记录或没存盘的编辑，也不会备份代码。
 
-按上面的默认方式装好 Node.js 和技能后，先保存手头的文件，打开**你自己项目的最外层文件夹**，例如平时在 AI 里打开的那个文件夹。安装包可以关掉。
+装好 Node.js 和技能后，先保存手头的文件，打开**你自己项目的最外层文件夹**，例如平时在 AI 里打开的那个文件夹。安装包可以关掉。
 
-**Windows**　点击文件夹顶部的地址栏，输入 `cmd`，按回车。在弹出的命令提示符里粘贴这一行，再按回车。
+**Windows**　点击文件夹顶部的地址栏，输入 `cmd`，按回车。下例适用于安装时勾选了 **OpenAI Codex** 的用户。装到了别处？双击解压目录里的 `START-HERE.html`，点「来不及交接怎么办？」，选你安装过的客户端，复制对应命令。粘贴到命令提示符，按回车。
 
 ```bat
-node "%USERPROFILE%\.agents\skills\handoff\scripts\handoff.mjs" snap rescue
+node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue
 ```
 
 **macOS / Linux**　在项目文件夹中打开终端，粘贴这一行并按回车。
@@ -99,7 +107,7 @@ node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
 请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。
 ```
 
-用网页版时，请先检查并附上 `rescue.md`，再说明任务目标。遇到 `Cannot find module`，请确认已按本页的默认方式安装技能。
+用网页版时，请先检查并附上 `rescue.md`，再说明任务目标。遇到 `Cannot find module`，请确认命令中的路径与[技能安装位置](#技能安装位置)一致。
 
 </details>
 
@@ -107,14 +115,14 @@ node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
 | --- | --- |
 | `Install Node.js LTS` 或找不到 `node` | 安装 Node.js LTS，重新打开终端或安装器。运行 `node -v` 应显示 v18 或更高版本。 |
 | 找不到 `bin/handoff-skills.mjs` | 完整解压，确认当前目录里同时有 `bin`、`src`、`skills` 和 `install.cmd`。 |
-| `Existing skill differs` | 已有不同版本的同名技能。先把报错指向的文件夹移到技能目录以外备份，再重试。 |
+| `Existing skill differs` | 已有不同版本的同名技能。可取消勾选该位置，先装其他客户端。要更新时，把提示中的文件夹移到技能目录以外备份，再重试。 |
 | 没看到技能 | 在解压目录运行 `node bin/handoff-skills.mjs doctor`。`global:YES` 表示该位置有两份技能说明和脚本，客户端是否加载请在新会话里试。缺少 Codex 时，在安装命令末尾加 `--targets codex` 重试。 |
 | AI 没发文件路径 | 在原对话里说「请确认交接单已保存，发我完整文件路径」。如果还没保存，试试上面的 `/handoff demo`。 |
 | 新对话找不到交接单 | 确认打开了同一个项目，任务名一致。也可以把文件路径发给它。若换了电脑，请直接附上检查过的交接单。 |
 
 ## 进阶用法
 
-- 双击安装与上面的命令都会装到当前用户的 `.agents/skills` 和已检测到的客户端目录。`--no-overwrite` 跳过相同版本，遇到不同版本会停止。**去掉此参数会覆盖同名文件**，更新前先备份。加 `--dry-run` 只预览位置。
+- Windows 安装窗口仅处理勾选的位置。终端命令 `install --global` 未指定 `--targets` 时会安装到当前用户的 `.agents/skills` 和已检测到的客户端目录。`--no-overwrite` 跳过相同版本，遇到不同版本会停止。**去掉此参数会覆盖同名文件**，更新前先备份。加 `--dry-run` 只预览位置。
 - 指定客户端可加 `--targets claude,codex`。只给一个项目安装时，去掉 `--global` 并加 `--dir "项目路径"`。要卸载某个位置，先备份，再从解压目录运行 `node bin/handoff-skills.mjs uninstall --global --targets codex`。它会删除该位置整个 `handoff` 和 `pickup` 目录，省略 `--targets` 会检查所有位置。
 - 多个任务请用不同的名字。`/pickup` 不带名字时，单个任务会自动选中，有多个时可按名称或编号选择。
 - 下方短命令需要在解压目录运行一次 `npm link`（Windows 用 `npm.cmd link`）。也可将 `handoff-skills` 替换为 `node "解压目录的完整路径/bin/handoff-skills.mjs"`。**在要交接的项目目录里**运行记录、检查和读取命令。

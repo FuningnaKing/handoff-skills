@@ -65,6 +65,7 @@ details{border-bottom:1px solid var(--line);padding:14px 0}
 details p{overflow-wrap:anywhere;margin:8px 0 4px;font-size:15px}
 summary{font-weight:600;cursor:pointer}
 summary::marker{color:var(--green)}
+select{max-width:100%;font:inherit;color:var(--ink);background:white;border:1px solid #b2c6bc;border-radius:7px;padding:5px 10px;cursor:pointer}
 footer{font-size:14px;color:var(--soft);padding:0 0 32px}
 [hidden]{display:none!important}
 @media(max-width:800px){
@@ -122,14 +123,17 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
         </div>
         <div class="panel" id="win">
           <p><b>Windows</b>　右键 ZIP，选「全部解压缩」。打开解压后的文件夹，找到和本指南放在一起的 <b>install.cmd</b>，双击运行。</p>
-          <p class="small">如果系统隐藏了扩展名，文件可能显示为 install。</p>
+          <p>勾选你使用的 AI 客户端，点<strong>「安装」</strong>。看到「安装完成」后，点<strong>「完成」</strong>。</p>
+          <p class="small">检测到的客户端会自动勾选，也可以手动改。只装 Codex？点「清空」，再勾选 OpenAI Codex 即可。取消勾选不会卸载已有技能。</p>
+          <p class="small">用 OpenCode 时勾选「共享目录」。它默认不勾选。</p>
         </div>
         <div class="panel" id="unix">
           <p><b>macOS / Linux</b>　解压 ZIP，在包含本指南和 <code>bin</code> 文件夹的目录打开终端，粘贴下面这一行并按回车。</p>
           <div class="line bubble"><code>node bin/handoff-skills.mjs install --global --no-overwrite</code></div>
+          <p class="small">这条命令会安装到共享目录和已检测到的客户端。看到下面这行就装好了。</p>
+          <div class="terminal">Installed /handoff &amp; /pickup (global)</div>
         </div>
-        <div class="terminal">Installed /handoff &amp; /pickup (global)</div>
-        <p class="small">看到这行就装好了，可以关掉窗口。遇到其他提示请看<a href="#help">常见问题</a>。</p>
+        <p class="small">安装时遇到问题？查看<a href="#help">常见问题</a>。</p>
       </article>
     </div>
     <p class="hint"><strong>装好后，完全退出再打开 AI 客户端。</strong>选你平时写代码的项目文件夹。安装包可以关掉了。</p>
@@ -180,17 +184,30 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
       <p><strong>现在用不了 AI，想先记下项目现状？</strong>下面的 <code>snap</code> 就是做这件事的。它在电脑上运行，不消耗 AI 额度。它能列出部分改动过的文件名，没有 Git 也能列出最近保存的文件名。它看不到聊天记录或没存盘的编辑，也不会备份代码。</p>
       <p><b>① 先保存手头的文件。</b> 确认已按<a href="#install">上面的步骤</a>安装 Node.js 和技能。打开<strong>你自己项目的最外层文件夹</strong>，也就是平时在 AI 里打开的那个文件夹。安装包可以关掉。</p>
       <p><b>② 选自己的系统，只执行对应的一行。</b></p>
-      <p><b>Windows</b>　点击文件夹顶部的地址栏，输入 <code>cmd</code>，按回车。在弹出的命令提示符里粘贴这一行，再按回车。</p>
-      <div class="line bubble"><code>node "%USERPROFILE%\.agents\skills\handoff\scripts\handoff.mjs" snap rescue</code></div>
+      <p><b>Windows</b>　点击项目文件夹顶部的地址栏，输入 <code>cmd</code>，按回车。选一个你装过技能的位置，把下方命令粘贴到命令提示符里，再按回车。</p>
+      <p id="rescue-picker" hidden><label>安装位置　
+        <select id="rescue-target">
+          <option value=".codex">OpenAI Codex</option>
+          <option value=".claude">Claude Code</option>
+          <option value=".gemini\config">Google Antigravity</option>
+          <option value=".cursor">Cursor</option>
+          <option value=".copilot">GitHub Copilot</option>
+          <option value=".agents">共享目录（OpenCode / Codex）</option>
+        </select>
+      </label></p>
+      <noscript>以下命令以 OpenAI Codex 为例。使用其他客户端时，请将 .codex 换成对应的目录。</noscript>
+      <div class="line bubble"><code id="rescue-command" aria-live="polite">node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue</code></div>
       <p><b>macOS / Linux</b>　在项目文件夹中打开终端，粘贴这一行并按回车。</p>
       <div class="line bubble"><code>node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue</code></div>
-      <p>看到 <code>Handoff saved</code> 和项目里的 <code>.handoff/rescue.md</code> 路径就成功了。<code>rescue</code> 是这份应急记录的名字。重复运行会把同名旧版放进 <code>.handoff/history/</code>。提示 <code>Cannot find module</code> 时，检查是否已按本页的默认方式安装技能。</p>
+      <p>看到 <code>Handoff saved</code> 和项目里的 <code>.handoff/rescue.md</code> 路径就成功了。<code>rescue</code> 是这份应急记录的名字。重复运行会把同名旧版放进 <code>.handoff/history/</code>。提示 <code>Cannot find module</code> 时，检查命令中的安装位置是否选对。</p>
       <p><b>③ 等能用 AI 时，在同一项目的新对话里补上目标。</b> 把「排查登录失败」换成自己的任务。用网页版时，先检查并附上 <code>rescue.md</code>。</p>
       <div class="line bubble"><span>请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。</span></div>
     </details>
     <details>
-      <summary>找不到 install.cmd，或提示 Extract the entire ZIP</summary>
-      <p>确认已经解压整个 ZIP。打开能同时看到 <code>bin</code>、<code>src</code>、<code>skills</code> 和本指南的文件夹，里面就有安装器。Windows 也可以在这个文件夹的地址栏输入 <code>cmd</code>，回车后执行第 02 步 macOS / Linux 下的命令。</p>
+      <summary>找不到 install.cmd、窗口打不开，或提示 Extract the entire ZIP</summary>
+      <p>确认已经解压整个 ZIP。打开能同时看到 <code>bin</code>、<code>src</code>、<code>skills</code> 和本指南的文件夹，里面就有安装器（可能显示为 <code>install</code>）。</p>
+      <p>如果窗口打不开，可以在这个文件夹的地址栏输入 <code>cmd</code>，回车后执行下面的命令。它只安装到 Codex。需要其他位置时，把 <code>codex</code> 改为 <code>claude</code>、<code>antigravity</code>、<code>cursor</code>、<code>copilot</code> 或 <code>agents</code>（共享目录）。</p>
+      <div class="line bubble"><code>node bin/handoff-skills.mjs install --global --targets codex --no-overwrite</code></div>
     </details>
     <details>
       <summary>提示 Install Node.js LTS，或找不到 node</summary>
@@ -198,7 +215,7 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
     </details>
     <details>
       <summary>提示 Existing skill differs</summary>
-      <p>电脑上有同名技能，内容和这份安装包不同。安装器遇到这种情况会停下。请确认旧版用途，把提示中的文件夹移到技能目录以外备份，再重试。内容相同的版本会自动跳过。</p>
+      <p>电脑上有同名技能，内容和这份安装包不同。可以先取消勾选该位置，给其他客户端安装。若要更新这个位置，请确认旧版用途，把提示中的文件夹移到技能目录以外备份，再重试。内容相同的版本会自动跳过。</p>
     </details>
     <details>
       <summary>安装成功了，AI 还是不认识这两个技能</summary>
@@ -239,6 +256,16 @@ function selectOS(selected) {
 for (const button of choices) button.addEventListener('click', () => selectOS(button));
 selectOS(choices[/Mac|Linux/i.test(navigator.platform) ? 1 : 0]);
 tabs.hidden = false;
+
+const target = document.getElementById('rescue-target');
+const command = document.getElementById('rescue-command');
+const codexExample = command.textContent;
+function updateRescueCommand() {
+  command.textContent = codexExample.replace('.codex', target.value);
+}
+target.addEventListener('change', updateRescueCommand);
+updateRescueCommand();
+document.getElementById('rescue-picker').hidden = false;
 
 for (const box of document.querySelectorAll('.bubble')) {
   const source = box.firstElementChild;

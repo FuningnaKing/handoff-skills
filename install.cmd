@@ -1,19 +1,25 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-set "result=1"
 echo handoff-skills    /handoff + /pickup
 echo.
 if not exist "%~dp0bin\handoff-skills.mjs" goto extract
 if not exist "%~dp0src\installer.mjs" goto extract
 if not exist "%~dp0src\core.mjs" goto extract
+if not exist "%~dp0src\install-windows.ps1" goto extract
+if not exist "%~dp0src\install-windows.xaml" goto extract
+for %%S in (handoff pickup) do (
+  if not exist "%~dp0skills\%%S\SKILL.md" goto extract
+  if not exist "%~dp0skills\%%S\scripts\handoff.mjs" goto extract
+)
+set "nodePath="
 for %%N in (node.exe) do set "nodePath=%%~$PATH:N"
 if not defined nodePath goto needNode
 "%nodePath%" -e "process.exit(Number(process.versions.node.split('.')[0]) >= 18 ? 0 : 1)"
 if errorlevel 1 goto needNode
-"%nodePath%" "%~dp0bin\handoff-skills.mjs" install --global --no-overwrite
+echo Choose your apps in the setup window.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "%~dp0src\install-windows.ps1" -NodePath "%nodePath%"
 if errorlevel 1 goto failed
-set "result=0"
-goto finish
+exit /b 0
 
 :needNode
 echo Install Node.js LTS ^(18+^) and run install.cmd again.
@@ -26,10 +32,10 @@ goto finish
 
 :failed
 echo.
-echo Installation stopped. See the message above.
+echo Could not open the installer. See the message above.
 
 :finish
 echo.
 echo Quick guide / help: open START-HERE.html in the extracted folder.
 pause
-exit /b %result%
+exit /b 1
