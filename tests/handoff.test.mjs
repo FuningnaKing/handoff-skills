@@ -830,27 +830,33 @@ test('Windows launcher handles incomplete extraction, missing Node, spaces and c
     fs.mkdirSync(home);
     fs.mkdirSync(cwd);
     fs.copyFileSync(path.join(src, 'install.cmd'), path.join(cwd, 'install.cmd'));
-    const env = { ...process.env, HOME: home, USERPROFILE: home };
+    // Windows ignores environment key casing, but a spread copy of process.env does not.
+    // Give the launcher a private home and only the Node version running this test.
+    const system32 = path.join(process.env.SystemRoot, 'System32');
+    const env = {
+      HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot,
+      PATH: [path.dirname(process.execPath), system32].join(path.delimiter),
+    };
     const options = { cwd, windowsHide: true, encoding: 'utf8', input: '\r\n', timeout: 15000 };
     assert.equal(execFileSync(process.execPath, ['-p', 'require("node:os").homedir()'],
       { ...options, env }).trim(), home);
-    const run = (vars = env) => spawnSync('cmd.exe', ['/d', '/c', 'install.cmd'], { ...options, env: vars });
+    const run = (vars = env) => {
+      const result = spawnSync('cmd.exe', ['/d', '/c', '.\\install.cmd'], { ...options, env: vars });
+      assert.ifError(result.error);
+      return result;
+    };
     const incomplete = run();
     assert.equal(incomplete.status, 1);
     assert.match(incomplete.stdout, /Extract the entire ZIP/);
     for (const item of ['bin', 'src', 'skills']) {
       fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
-    const noNode = { ...env };
-    for (const key of Object.keys(noNode)) {
-      if (key.toLowerCase() === 'path') noNode[key] = path.join(env.SystemRoot, 'System32');
-    }
-    const missing = run(noNode);
+    const missing = run({ ...env, PATH: system32 });
     assert.equal(missing.status, 1);
     assert.match(missing.stdout, /Install Node.js LTS/);
     assert.deepEqual(fs.readdirSync(home), []);
     const success = run();
-    assert.equal(success.status, 0, success.stderr);
+    assert.equal(success.status, 0, success.stdout + success.stderr);
     assert.equal(success.stderr, '');
     assert.match(success.stdout, /Installed .*\(global\)/);
     const skill = path.join(home, '.agents', 'skills', 'pickup', 'SKILL.md');
