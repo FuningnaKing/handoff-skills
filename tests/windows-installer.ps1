@@ -33,18 +33,19 @@ switch ($env:HANDOFF_TEST_ACTION) {
     'switch' {
         Click $ui.SwitchMode
         Check-Selection ''
-        if ($choices.codex.IsEnabled) { throw 'Modified files must be protected' }
+        if (!$choices.codex.IsEnabled) { throw 'Modified skills must be selectable' }
         Click $ui.Detected
-        Check-Selection 'claude,cursor,agents'
+        Check-Selection 'claude,codex,cursor,agents'
         Click $ui.Clear
         Check-Selection ''
         Click $ui.SwitchMode
         Check-Selection 'claude,codex,cursor'
         Click $ui.SwitchMode
         Check-Selection ''
-        $choices.claude.IsChecked = $true
+        $choices.codex.IsChecked = $true
         Click $ui.Install
         if ($ui.Review.Visibility -ne 'Visible') { throw 'Missing review before removal' }
+        if (!$ui.Description.Text.Contains((Localize '自定义文件' 'custom files'))) { throw 'Missing folder removal warning' }
         Click $ui.Cancel
         return
     }
@@ -60,13 +61,13 @@ switch ($env:HANDOFF_TEST_ACTION) {
     }
     { $_ -in 'remove-one','remove-rest' } {
         Check-Selection ''
-        if (!$Uninstall -or $choices.codex.IsEnabled -or $choices.copilot.IsEnabled) { throw 'Unsafe selection enabled' }
+        if (!$Uninstall -or !$choices.codex.IsEnabled -or $choices.copilot.IsEnabled) { throw 'Incorrect available locations' }
         if ($_ -eq 'remove-one') {
             $choices.claude.IsChecked = $true
             Check-Selection 'claude'
         } else {
             Click $ui.Detected
-            Check-Selection 'cursor,agents'
+            Check-Selection 'codex,cursor,agents'
         }
         Click $ui.Install
         if ($ui.Review.Visibility -ne 'Visible' -or $ui.Picker.Visibility -eq 'Visible') { throw 'Missing review' }

@@ -224,12 +224,13 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
     </details>
     <details id="uninstall">
       <summary>怎么卸载技能？以前的交接单会丢吗？</summary>
-      <p><strong>交接单和历史都会保留。</strong>卸载器只移除所选位置里与安装包匹配的 <code>/handoff</code> 和 <code>/pickup</code>，不会卸载 AI 客户端，也不会动其他技能。</p>
+      <p><strong>交接单和历史都会保留。</strong>旧版、改过的技能和不完整的安装都能卸载。卸载不会影响 AI 客户端或其他技能。</p>
+      <p><strong>确认后会删除所选位置的整个 <code>handoff</code> 和 <code>pickup</code> 文件夹，包括自定义文件。</strong>需要保留的内容请先备份。</p>
       <p><b>Windows</b>　双击本指南旁边的 <strong>uninstall.cmd</strong>，也可以在安装窗口右上角点「卸载技能」。</p>
       <p>① 默认不勾选任何位置。只想从 Codex 移除，就只勾选「OpenAI Codex」，点「下一步」。</p>
       <p>② 核对清单。选错了可以点「上一步」或「取消」。确定后，点红色的<strong>「确认卸载」</strong>。</p>
       <p>③ 看到「卸载完成」后点「完成」，完全退出并重新打开相关客户端。</p>
-      <p><b>显示「已保护」？</b> 文件可能被改过、版本不同或无法检查。这个位置会保留，请先核对文件和安装包。</p>
+      <p><b>显示「已保护」？</b> 请检查路径和访问权限。卸载器会保留包含链接、挂载点、特殊文件或无法安全检查的位置。</p>
       <p><b>卸载后还能用？</b> 客户端可能也在读取「共享目录」。移除共享副本会影响所有使用它的客户端。</p>
       <p><b>macOS / Linux</b>　在解压目录打开终端。先确认目录里有 <code>uninstall.cmd</code>。<strong>旧版（如 v0.1.1）会忽略卸载预览，直接删除文件。</strong> 使用新版时，以下命令可以预览 Codex 的卸载清单。</p>
       <div class="line bubble"><code>node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run</code></div>

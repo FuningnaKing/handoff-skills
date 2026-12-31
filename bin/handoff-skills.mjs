@@ -130,7 +130,8 @@ Quick Usage:
   handoff-skills done [slot]                   Archive a finished slot into .handoff/history/
   handoff-skills doctor                        Inspect detected agents & skill installations
   handoff-skills uninstall [--global] [--targets codex,claude] [--dry-run]
-                                              Remove matching skills (all locations if omitted)
+                                              Remove selected handoff and pickup folders and all contents
+                                              Without --targets, require matching copies across all locations
 
 Out of AI quota? Run recover in a terminal in your project folder.
   Choose a number, review the excerpt, then type y to save. Press Enter alone to cancel.
@@ -230,6 +231,7 @@ function main() {
       }
       if (res.dryRun) console.log(`Preview only (${scope}). No files changed.`);
       const entries = res.dryRun ? res.planned : res.removed;
+      if (res.dryRun && entries.length) console.log('Removal includes all contents of the listed folders, including custom files.');
       if (!entries.length) console.log(`No ${scope} skills found to remove.`);
       for (const r of entries) {
         console.log(`  ${res.dryRun ? 'Would remove' : 'Removed'} [${r.target}/${r.skill}] ${r.path}`);

@@ -80,7 +80,7 @@ function Set-LocationRow($box, $item) {
         $box.IsEnabled = $item.globalUninstall -in 'ready','partial'
         if ($box.IsEnabled) {
             $badge = Localize '可卸载' 'Ready to remove'
-            if ($item.globalUninstall -eq 'partial') { $badge = Localize '仅剩一个技能' 'One skill left' }
+            if ($item.globalUninstall -eq 'partial') { $badge = Localize '可卸载残留' 'Partial install' }
             $ink = '#2456B7'
             $tint = '#EAF1FF'
         } elseif ($item.globalUninstall -eq 'absent') {
@@ -146,13 +146,13 @@ function Show-Picker([switch]$KeepSelection) {
         $ui.Section.Text = Localize '卸载位置' 'Uninstall locations'
         $ui.Detected.Content = Localize '全选可卸载项' 'Select all available'
         $ui.Detected.IsEnabled = $boxes.IsEnabled -contains $true
-        $ui.Description.Text = Localize '只移除勾选位置的 /handoff 和 /pickup。你的项目和交接单都会保留。' 'Remove /handoff and /pickup from selected locations. Your projects and notes will stay in place.'
+        $ui.Description.Text = Localize '只删除勾选位置的 /handoff 和 /pickup 文件夹。旧版和改过的技能也可以卸载。' 'Remove the selected /handoff and /pickup folders, including older or edited copies.'
         if (!$ui.Detected.IsEnabled) {
             $ui.Description.Text = Localize '当前用户下没有可直接卸载的技能。' 'No skills are available to uninstall for this user.'
         }
         $ui.Hint.Text = Localize '下一步可以核对清单。共享目录可能被多个客户端使用。' 'Review your choices before removal. Several apps may use the shared folder.'
         if ($report.globalUninstall -contains 'protected') {
-            $ui.Hint.Text = Localize '「已保护」表示文件有变化、版本不同或无法检查。卸载会保留这些位置，请核对原安装包和文件。' 'Protected locations have changed or could not be checked. They will be kept. Check your files and the original download.'
+            $ui.Hint.Text = Localize '「已保护」表示路径包含链接、挂载点、特殊文件或无法检查。请检查路径和访问权限。' 'Protected locations contain links, mount points or special files, or could not be checked. Check paths and permissions.'
         }
         $ui.Install.Content = Localize '下一步' 'Next'
     } else {
@@ -184,7 +184,7 @@ function Show-Review($selected) {
     $state.Reviewed = $selected
     $state.Expected = ($preview.planned | ForEach-Object { $_.target + '/' + $_.skill }) -join ','
     $ui.Heading.Text = Localize '确认卸载这些技能？' 'Uninstall these skills?'
-    $ui.Description.Text = Localize '请核对下方清单。点击「确认卸载」后才会删除文件。' 'Check the list below. Files are only removed when you click Uninstall.'
+    $ui.Description.Text = Localize '点击「确认卸载」会删除下列技能文件夹及其全部内容，包括本地修改和自定义文件。' 'Uninstall deletes the listed skill folders and all contents, including local edits and custom files.'
     $ui.Summary.Text = $lines -join [Environment]::NewLine
     $ui.SharedWarning.Visibility = 'Collapsed'
     if ($selected.Tag -contains 'agents') {
@@ -269,7 +269,7 @@ function Invoke-Setup([switch]$ConfirmRemoval) {
             $message = Localize '卸载清单有变化，未删除任何文件。请点「上一步」重新核对。' 'Nothing was removed. Click Back and review the updated list.'
         } elseif ($message -match '^Protected skill: ([^\r\n]+)') {
             $path = $Matches[1]
-            $message = (Localize '文件有变化或无法检查，已停止卸载。请检查下列目录，重新打开卸载器。' 'Uninstall stopped. Check the following folder and reopen setup.') + [Environment]::NewLine + $path
+            $message = (Localize '无法安全检查下列目录，已停止卸载。请检查链接、挂载点、特殊文件和访问权限。' 'Uninstall stopped. Check the following folder for links, mounts, special files or missing permissions.') + [Environment]::NewLine + $path
         }
         $ui.Problem.Text = $message
         $ui.Alert.Visibility = 'Visible'

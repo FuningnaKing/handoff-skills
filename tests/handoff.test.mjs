@@ -855,31 +855,53 @@ test('uninstall preview, scoped removal and retries leave notes and other skills
   assert.deepEqual(JSON.parse(run('-t', 'codex').stdout).removed, []);
 });
 
-test('uninstall preflights all selections and preserves modified, incomplete and extra files', (t) => {
+test('selected locations allow old, edited and incomplete skill folders including custom files', (t) => {
   const homeDir = workspace(t);
   const options = { homeDir, scope: 'global', targets: ['claude', 'codex'] };
   installSkills(options);
-  const pickup = path.join(homeDir, '.codex', 'skills', 'pickup');
-  const note = path.join(pickup, 'SKILL.md');
-  const orig = fs.readFileSync(note, 'utf8');
-  const extra = path.join(pickup, 'scripts', 'notes.txt');
-  const check = () => {
-    assert.throws(() => uninstallSkills(options), /Protected.*pickup/);
-    assert.ok(fs.existsSync(path.join(homeDir, '.claude', 'skills', 'handoff', 'SKILL.md')));
-    assert.ok(fs.existsSync(path.join(homeDir, '.codex', 'skills', 'handoff', 'SKILL.md')));
-  };
-  fs.writeFileSync(note, 'someone else');
-  check();
-  assert.equal(fs.readFileSync(note, 'utf8'), 'someone else');
-  fs.unlinkSync(note);
-  check();
-  fs.writeFileSync(note, orig.replace(/\r?\n/g, '\r\n'));
+  const base = path.join(homeDir, '.codex', 'skills');
+  const note = path.join(base, 'pickup', 'SKILL.md');
+  const extra = path.join(base, 'pickup', 'assets', 'local', 'notes.txt');
+  const report = () => inspectInstallations({ homeDir }).find(r => r.target === 'codex');
+  fs.writeFileSync(path.join(base, 'handoff', 'scripts', 'handoff.mjs'), '// old runtime');
+  fs.writeFileSync(note, 'local edits');
+  fs.mkdirSync(path.dirname(extra), { recursive: true });
   fs.writeFileSync(extra, 'custom');
-  check();
+  assert.equal(report().globalUninstall, 'ready');
+  assert.equal(report().globalInstalled, true);
+  fs.unlinkSync(note);
+  assert.equal(report().globalInstalled, false);
+  assert.equal(report().globalUninstall, 'partial');
+  const selected = { ...options, targets: ['codex'] };
+  const preview = uninstallSkills({ ...selected, dryRun: true });
+  assert.deepEqual(preview.planned.map(r => r.path), ['handoff', 'pickup'].map(name => path.join(base, name)));
   assert.equal(fs.readFileSync(extra, 'utf8'), 'custom');
-  fs.unlinkSync(extra);
-  fs.renameSync(path.join(homeDir, '.codex', 'skills', 'handoff'), path.join(homeDir, 'backup'));
-  assert.equal(uninstallSkills(options).removed.length, 3);
+  assert.deepEqual(uninstallSkills({ ...selected, expected: 'codex/handoff,codex/pickup' }).removed, preview.planned);
+  assert.deepEqual(fs.readdirSync(base), []);
+  assert.ok(fs.existsSync(path.join(homeDir, '.claude', 'skills', 'pickup', 'SKILL.md')));
+  fs.mkdirSync(path.join(base, 'pickup'));
+  assert.deepEqual(uninstallSkills(selected).removed.map(r => r.skill), ['pickup']);
+});
+
+test('uninstall requires an explicit target to remove non-matching copies', (t) => {
+  const cwd = workspace(t);
+  const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [cli, 'uninstall', ...args],
+    { cwd, encoding: 'utf8', windowsHide: true });
+  installSkills({ projectDir: cwd, targets: ['codex', 'agents'] });
+  const note = path.join(cwd, '.codex', 'skills', 'pickup', 'SKILL.md');
+  fs.writeFileSync(note, 'custom');
+  const implicit = run();
+  assert.equal(implicit.status, 1);
+  assert.match(implicit.stderr, /--targets/);
+  assert.ok(fs.existsSync(path.join(cwd, '.agents', 'skills', 'handoff')));
+  const preview = run('--targets', 'codex', '--dry-run');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /all contents/i);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'custom');
+  assert.equal(run('--targets', 'codex').status, 0);
+  assert.equal(fs.existsSync(note), false);
+  assert.ok(fs.existsSync(path.join(cwd, '.agents', 'skills', 'handoff')));
 });
 
 test('uninstall blocks links and permission failures, including changes after preview', (t) => {
@@ -888,6 +910,8 @@ test('uninstall blocks links and permission failures, including changes after pr
   installSkills(options);
   const skill = path.join(projectDir, '.codex/skills/handoff');
   const file = path.join(skill, 'scripts/handoff.mjs');
+  const nested = path.join(skill, 'custom', 'nested');
+  fs.mkdirSync(nested, { recursive: true });
   const real = fs.lstatSync;
   let blocked;
   let fail;
@@ -899,8 +923,8 @@ test('uninstall blocks links and permission failures, including changes after pr
       if (fail === 2) throw Object.assign(new Error('Access denied'), { code: 'EACCES' });
       return { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false };
     };
-    for (blocked of [path.join(projectDir, '.codex'), path.dirname(skill), skill, path.dirname(file),
-      file, path.join(skill, 'SKILL.md')]) {
+    for (blocked of [projectDir, path.join(projectDir, '.codex'), path.dirname(skill), skill, path.dirname(file),
+      file, path.join(skill, 'SKILL.md'), nested]) {
       fail = 1;
       assert.throws(() => uninstallSkills(options), /Protected/);
       const report = inspectInstallations({ projectDir, homeDir: projectDir });
@@ -917,14 +941,44 @@ test('uninstall blocks links and permission failures, including changes after pr
   }
 });
 
+test('uninstall checks all selected locations for device changes and special files before removing any', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, targets: ['claude', 'codex'] };
+  installSkills(options);
+  const base = path.join(projectDir, '.codex', 'skills');
+  const folder = path.join(base, 'pickup', 'custom');
+  const file = path.join(folder, 'attachment');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(file, 'keep');
+  const real = fs.lstatSync;
+  let blocked;
+  t.mock.method(fs, 'lstatSync', (name, ...args) => {
+    const entry = real(name, ...args);
+    if (name === blocked) {
+      if (name === file) entry.isFile = () => false;
+      else entry.dev += 1;
+    }
+    return entry;
+  });
+  for (blocked of [base, folder, file]) {
+    assert.throws(() => uninstallSkills(options), /Protected/);
+    assert.ok(fs.existsSync(path.join(projectDir, '.claude', 'skills', 'handoff', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(base, 'handoff', 'SKILL.md')));
+    assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  }
+});
+
 test('uninstall refuses directory links at every level, including the client root', (t) => {
-  for (const relative of ['.codex', '.codex/skills', '.codex/skills/handoff', '.codex/skills/handoff/scripts']) {
+  for (const relative of ['.codex', '.codex/skills', '.codex/skills/handoff', '.codex/skills/handoff/scripts',
+    '.codex/skills/handoff/custom/nested']) {
     const projectDir = workspace(t);
-    const options = { projectDir, targets: ['codex'] };
+    const options = { projectDir, targets: ['claude', 'codex'] };
     installSkills(options);
     const link = path.join(projectDir, relative);
+    fs.mkdirSync(link, { recursive: true });
     const outside = path.join(projectDir, 'other');
     fs.renameSync(link, outside);
+    fs.writeFileSync(path.join(outside, 'keep.txt'), 'outside');
     try {
       fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
     } catch (err) {
@@ -932,6 +986,8 @@ test('uninstall refuses directory links at every level, including the client roo
       throw err;
     }
     assert.throws(() => uninstallSkills(options), /Protected/, relative);
+    assert.ok(fs.existsSync(path.join(projectDir, '.claude/skills/handoff/SKILL.md')));
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside');
     assert.ok(fs.lstatSync(link).isSymbolicLink());
     assert.ok(fs.existsSync(path.join(projectDir, '.codex/skills/handoff/scripts/handoff.mjs')));
   }
@@ -1017,10 +1073,9 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     fs.renameSync(path.join(home, '.claude/skills/pickup'), path.join(home, 'saved-pickup'));
     exercise('changed', ['claude', 'codex', 'cursor', 'agents'], 'uninstall.cmd');
     exercise('remove-one', ['codex', 'cursor', 'agents'], 'uninstall.cmd');
-    exercise('remove-rest', ['codex'], 'uninstall.cmd');
     assert.equal(fs.readFileSync(skill, 'utf8'), 'user version');
-    assert.ok(fs.existsSync(path.join(home, '.codex/skills/handoff/SKILL.md')));
-    for (const client of ['.claude', '.cursor', '.agents']) {
+    exercise('remove-rest', [], 'uninstall.cmd');
+    for (const client of ['.claude', '.codex', '.cursor', '.agents']) {
       assert.deepEqual(fs.readdirSync(path.join(home, client, 'skills')), []);
     }
   });

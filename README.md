@@ -148,10 +148,10 @@ For web chat, review and attach `rescue.md` and explain the task. If you see `Ca
 2. Check the apps you want to remove the skills from and click **Next**. Nothing starts checked. For Codex alone, select only **OpenAI Codex**.
 3. Review the list and click the red **Uninstall** button. When you see **Uninstall complete**, click **Done** and restart the affected apps.
 
-Setup removes only copies of `/handoff` and `/pickup` that match the package in the selected locations. Your apps, other skills, project notes and history in `.handoff/` stay in place.
+You can remove older, edited or incomplete copies. **Uninstall deletes the entire `handoff` and `pickup` folders in the selected locations, including custom files.** Back up anything you want to keep first. Your apps, other skills, project notes and history in `.handoff/` stay in place.
 
 - **Skills still available?** Your app may also read the shared folder. Removing the shared copy affects every app that uses it.
-- **Protected location?** Setup leaves it alone. Check for edits, version differences or unreadable files.
+- **Protected location?** Check the path and permissions. Setup skips locations it cannot inspect safely, including links, mount points and special files.
 
 **macOS / Linux or command line** — Open a terminal in the extracted folder. First check that it contains `uninstall.cmd`. Older versions such as v0.1.1 ignore `--dry-run` during uninstall and delete files immediately. To preview removal for Codex, run
 
@@ -159,7 +159,7 @@ Setup removes only copies of `/handoff` and `/pickup` that match the package in 
 node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run
 ```
 
-Check the paths, then run the command again without `--dry-run` and restart the app. Keep `--targets` to limit removal to the selected apps. Omitting it includes every supported location. For a project installation, replace `--global` with `--dir "/path/to/project"`.
+Check the paths, then run the command again without `--dry-run` and restart the app. Use `--targets` to select apps or `--targets all` to remove all copies, including edited ones. Omitting `--targets` checks every supported location and stops before removal if any copy differs from the package. For a project installation, replace `--global` with `--dir "/path/to/project"`.
 
 ## More options
 

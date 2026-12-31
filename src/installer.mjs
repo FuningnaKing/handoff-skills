@@ -161,34 +161,50 @@ export function installSkills({
   return { scope, dryRun, installed };
 }
 
-// Only the two files shipped with this version are candidates for removal.
-// Never follow a link below the selected home or workspace, even for doctor.
+// A selected skill is a folder, independent of the installer version.
+// Inventory ordinary entries only. Never follow links, even for doctor.
 function inspectSkill(root, dir) {
   const protectedSkill = { state: 'protected', installed: false };
   try {
     let current = path.resolve(root);
     const relative = path.relative(current, dir);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return protectedSkill;
-    for (const part of relative.split(path.sep)) {
+    let device;
+    for (const part of ['', ...relative.split(path.sep)]) {
       current = path.join(current, part);
       const entry = fs.lstatSync(current, { throwIfNoEntry: false });
       if (!entry) return { state: 'absent', installed: false };
       if (entry.isSymbolicLink() || !entry.isDirectory()) return protectedSkill;
+      if (device !== undefined && device !== entry.dev) return protectedSkill;
+      device = entry.dev;
     }
-    const scripts = path.join(dir, 'scripts');
-    if (!fs.lstatSync(scripts, { throwIfNoEntry: false })?.isDirectory()) return protectedSkill;
-    const files = SKILL_FILES.map(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }));
-    if (!files.every(file => file?.isFile() && file.size > 0)) return protectedSkill;
 
-    const src = path.join(SKILLS_SOURCE_DIR, path.basename(dir));
-    const matches = fs.readdirSync(dir).length === 2 && fs.readdirSync(scripts).length === 1 &&
-      files.every((file, i) => file.size <= 2 * fs.statSync(path.join(src, SKILL_FILES[i])).size) &&
-      sameSkill(src, dir);
-    return { state: matches ? 'ready' : 'protected', installed: true };
+    const dirs = [dir];
+    const files = new Map();
+    for (const folder of dirs) {
+      for (const name of fs.readdirSync(folder)) {
+        const child = path.join(folder, name);
+        const entry = fs.lstatSync(child);
+        if (entry.isSymbolicLink() || entry.dev !== device) return protectedSkill;
+        if (entry.isDirectory()) dirs.push(child);
+        else if (entry.isFile()) files.set(child, entry.size);
+        else return protectedSkill;
+      }
+    }
+    const installed = SKILL_FILES.every(name => files.get(path.join(dir, name)) > 0);
+    return { state: 'ready', installed, dirs, files };
   } catch {
-    // Unreadable paths and incomplete packages must never authorize deletion.
+    // An unreadable path is different from an incomplete installation.
     return protectedSkill;
   }
+}
+
+// Keep the historical, narrower scope of an unqualified "uninstall".
+function matchesPackage(dir, { installed, dirs, files }) {
+  const src = path.join(SKILLS_SOURCE_DIR, path.basename(dir));
+  return installed && dirs.length === 2 && files.size === SKILL_FILES.length &&
+    SKILL_FILES.every(name => files.get(path.join(dir, name)) <= 2 * fs.statSync(path.join(src, name)).size) &&
+    sameSkill(src, dir);
 }
 
 function inspectLocation(root, baseDir) {
@@ -202,12 +218,14 @@ function inspectLocation(root, baseDir) {
 
 export function uninstallSkills({
   scope = 'local',
-  targets = ['all'],
+  targets,
   homeDir = os.homedir(),
   projectDir = process.cwd(),
   dryRun = false,
   expected,
 } = {}) {
+  const implicit = targets === undefined;
+  if (implicit) targets = ['all'];
   if (!Array.isArray(targets) || !targets.length) throw new Error('Choose at least one uninstall target.');
   if (!['global', 'local'].includes(scope)) throw new Error('Invalid uninstall scope.');
   const specs = getTargetSpecs(homeDir, projectDir);
@@ -216,12 +234,16 @@ export function uninstallSkills({
   const planned = [];
   const removed = [];
 
-  function canRemove(dir) {
-    const { state } = inspectSkill(root, dir);
-    if (state === 'protected') {
-      throw new Error(`Protected skill: ${dir}\nCheck for changes, extra files, links or missing permissions. Use the original installer version.`);
+  function inspectForRemoval(dir) {
+    const skill = inspectSkill(root, dir);
+    if (skill.state === 'absent') return null;
+    if (skill.state === 'protected') {
+      throw new Error(`Protected skill: ${dir}\nCheck for links, mounted directories, special files or missing permissions.`);
     }
-    return state === 'ready';
+    if (implicit && !matchesPackage(dir, skill)) {
+      throw new Error(`Skill differs from this package: ${dir}\nUse --targets to select the apps whose skill folders and all contents you want to remove.`);
+    }
+    return skill;
   }
 
   // Check every selection before the first write, then recheck each skill.
@@ -229,7 +251,7 @@ export function uninstallSkills({
     const baseDir = scope === 'global' ? specs[target].globalDir : specs[target].localDir;
     for (const skill of SKILL_NAMES) {
       const dir = path.join(baseDir, skill);
-      if (canRemove(dir)) planned.push({ target, skill, path: dir });
+      if (inspectForRemoval(dir)) planned.push({ target, skill, path: dir });
     }
   }
 
@@ -239,10 +261,11 @@ export function uninstallSkills({
   }
   if (!dryRun) {
     for (const item of planned) {
-      if (!canRemove(item.path)) continue;
-      for (const name of SKILL_FILES) fs.unlinkSync(path.join(item.path, name));
-      fs.rmdirSync(path.join(item.path, 'scripts'));
-      fs.rmdirSync(item.path);
+      const skill = inspectForRemoval(item.path);
+      if (!skill) continue;
+      // Remove only inspected entries. A newly added file prevents rmdir.
+      for (const file of skill.files.keys()) fs.unlinkSync(file);
+      for (const folder of skill.dirs.reverse()) fs.rmdirSync(folder);
       removed.push(item);
     }
   }
