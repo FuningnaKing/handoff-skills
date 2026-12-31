@@ -382,6 +382,58 @@ test('recovery preserves Chinese questions mentioning literal tag names with or 
   assert.equal(p.excerpt, [...questions.map(q => 'user | ' + q), 'user | 保留', 'assistant | 答复'].join('\n'));
 });
 
+test('recovery preserves unspaced Chinese tag examples without exposing private blocks', t => {
+  const f = fixture(t);
+  const example = '示例中出现<system>后继续说明。';
+  const reply = '例子里用到<instructions>时请保留原文。';
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', example),
+    event('agent_message', reply),
+    event('agent_message', '答复 <system>私有内容？'),
+    event('user_message', '示例中出现<system>私有内容'),
+    event('agent_message', '示例中出现<system>后续私有内容</system>保留结尾'),
+    event('user_message', '示例中出现<system>后继续说明。\n私有上下文'),
+    response('user', ['示例中出现<system>', '私有记录'].map(text => ({ type: 'input_text', text }))),
+    event('agent_message', '示例中出现<system>后续私有内容。'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  const md = fs.readFileSync(f.recover(save(p)).mdPath, 'utf8');
+  for (const text of [p.excerpt, md]) {
+    assert.ok(text.includes('user | ' + example), text);
+    assert.ok(text.includes('assistant | ' + reply), text);
+    assert.match(text, /示例中出现保留结尾/);
+    assert.doesNotMatch(text, /私有/);
+  }
+});
+
+test('recovery keeps spaced tag examples from exposing later lines or text parts', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', '示例中出现 <system> 后继续说明。\n私有上下文'),
+    response('assistant', ['例子里用到 <instructions> 时请保留原文。', '私有记录']
+      .map(text => ({ type: 'output_text', text }))),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, 'user | 示例中出现\nassistant | 例子里用到');
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /私有/);
+});
+
+test('recovery excludes client and attributed tags even in unspaced Chinese tag examples', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    ...['<tool_result>', '<thinking>', '<environment_context>', '<system id="私有">',
+      '<image path="私有.png">', '<attachment name="私有.txt">', '<attachment>', '<image>']
+      .map((tag, i) => event('agent_message', i + '示例中出现' + tag + '后继续说明私有数据。')),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  const md = fs.readFileSync(f.recover(save(p)).mdPath, 'utf8');
+  assert.equal(p.excerpt, Array.from({ length: 8 }, (_, i) => 'assistant | ' + i + '示例中出现').join('\n'));
+  assert.doesNotMatch(md, /私有|tool_result|thinking|environment_context|<image|<attachment/);
+});
+
 test('recovery hides unterminated attachment bodies but preserves questions after separate image markers', t => {
   const f = fixture(t);
   f.log(f.codex, [
@@ -417,6 +469,40 @@ test('recovery treats unfinished client context as private even with spaces or p
     'assistant | Use `<tool_result>` in the example.',
   ].join('\n'));
   assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /private/);
+});
+
+test('recovery drops internal Codex task context in preview and saved notes', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', 'Before\n<codex_internal>private task</codex_internal>\nAfter'),
+    response('user', ['Begin', '<codex_internal_context source="client">', 'private metadata',
+      '</codex_internal_context>', 'End'].map(text => ({ type: 'input_text', text }))),
+    event('user_message', 'Continue\n<codex_internal>\nprivate instructions'),
+    event('user_message', '<agent.goal_objective>private goal</agent.goal_objective>'),
+    event('user_message', 'Request <codex_internal_context> private goal?'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, 'user | Before\nAfter\nuser | Begin\nEnd\nuser | Continue\nuser | Request');
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /codex_internal|private (task|metadata|instructions|goal)/);
+});
+
+test('recovery bounds quoted and image tag examples to avoid exposing later text parts', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', 'Use "<system>" as a literal.\nprivate instructions'),
+    response('assistant', ['Example: `<tool_result>`', 'private data'].map(text => ({ type: 'output_text', text }))),
+    event('user_message', 'Logo <image src="logo.png">\nprivate image'),
+    event('user_message', 'Fine <image src="logo.png" />\nMore prose'),
+    event('agent_message', 'Use `<tool_result>` in this example.'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.match(p.excerpt, /Fine <image src="logo.png" \/>\nMore prose/);
+  assert.match(p.excerpt, /Use `<tool_result>` in this example\./);
+  for (const text of [p.excerpt, fs.readFileSync(f.recover(save(p)).mdPath, 'utf8')]) {
+    assert.doesNotMatch(text, /private (instructions|data|image)/);
+  }
 });
 
 test('recovery redacts Digest parameters before preview and save', t => {

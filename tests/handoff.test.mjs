@@ -1579,6 +1579,32 @@ for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.m
     assert.equal(run(cwd, 'done', 'plan', '--json').status, 0);
   });
 
+  test(entry + ' rejects unsupported write options before touching files or the clipboard', t => {
+    const cwd = workspace(t);
+    const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+    const meta = fs.readFileSync(saved.metaPath, 'utf8');
+    const originalFiles = fs.readdirSync(path.dirname(saved.mdPath)).sort();
+    const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+    const log = path.join(cwd, 'clipboard.txt');
+    for (const args of [
+      ['done', 'plan', '--dry-run'], ['archive', '--dryrun', 'plan'], ['done', '--help'],
+      ['done', '--slto', 'other'], ['done', '-plan'], ['done', '-json'], ['done', '  '], ['archive', 'plan', '--json'],
+      ['snap', 'plan', '--dry-run'], ['snap', 'plan', '--title'], ['snap', '--slto', 'other'], ['snap', 'plan', '--copy', '--no-copy'],
+      ['check', 'plan', '--refresh-meta', '--dry-run'], ['copy', 'plan', '--dry-run'],
+    ]) {
+      const result = spawnSync(process.execPath, ['--require', hook, script, ...args, '--json'], {
+        cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: log, CLIP_FAILURE: '0' },
+      });
+      assert.equal(result.status, 1, args.join(' '));
+      assert.match(JSON.parse(result.stdout).error, /option|slot|Missing value/i);
+      assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), saved.markdown);
+      assert.equal(fs.readFileSync(saved.metaPath, 'utf8'), meta);
+      assert.deepEqual(fs.readdirSync(path.dirname(saved.mdPath)).sort(), originalFiles);
+      assert.ok(!fs.existsSync(log));
+    }
+    assert.equal(run(cwd, 'archive', 'plan', '--json').status, 0);
+  });
+
   test(entry + ' respects numeric boolean values without consuming a leading slot index', t => {
     const cwd = workspace(t);
     const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
@@ -1597,6 +1623,90 @@ for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.m
     assert.equal(fs.readFileSync(saved.metaPath, 'utf8'), meta);
     createOrUpdateHandoff({ cwd, slot: 'earlier', now: new Date(1000) });
     assert.equal(JSON.parse(run(cwd, 'read', '--json', '1').stdout).slot.slot, 'plan');
+  });
+
+  test(entry + ' disables check actions with a leading zero and keeps one-based indexes', t => {
+    const cwd = workspace(t);
+    const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+    const meta = fs.readFileSync(saved.metaPath, 'utf8');
+    const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+    const log = path.join(cwd, 'clipboard.txt');
+    const check = (...args) => spawnSync(process.execPath, ['--require', hook, script, 'check', ...args, '--json'], {
+      cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: log, CLIP_FAILURE: '0' },
+    });
+    for (const args of [['--copy', '0'], ['--refresh-meta', '0', 'plan'], ['--copy', '0', '--refresh-meta', '0']]) {
+      const p = check(...args);
+      assert.equal(p.status, 0, p.stderr + p.stdout);
+      assert.equal(JSON.parse(p.stdout).copied, false);
+    }
+    assert.equal(fs.existsSync(log), false);
+    assert.equal(fs.readFileSync(saved.metaPath, 'utf8'), meta);
+    fs.appendFileSync(saved.mdPath, '\nPASSWORD=TEST_ONLY\n');
+    const original = fs.readFileSync(saved.mdPath, 'utf8');
+    const disabled = check('--fix', '0');
+    assert.equal(disabled.status, 1);
+    assert.equal(JSON.parse(disabled.stdout).secretsFixed, 0);
+    assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), original);
+    createOrUpdateHandoff({ cwd, slot: 'earlier', now: new Date(1000) });
+    assert.equal(check('--fix', '0').status, 2);
+    const fixed = check('--fix', '1');
+    assert.equal(fixed.status, 0, fixed.stderr + fixed.stdout);
+    assert.equal(JSON.parse(fixed.stdout).slot, 'plan');
+    assert.equal(JSON.parse(fixed.stdout).secretsFixed, 1);
+  });
+
+  test(entry + ' keeps explicit snap slots separate from numeric copy values', t => {
+    const cwd = workspace(t);
+    const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+    const log = path.join(cwd, 'clipboard.txt');
+    const snap = (...args) => spawnSync(process.execPath, ['--require', hook, script, 'snap', ...(args.includes('--json') ? [] : ['--json']), ...args], {
+      cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: log, CLIP_FAILURE: '0' },
+    });
+    const originals = ['0', '1'].map(slot => {
+      const saved = JSON.parse(snap(slot, '--title', 'original ' + slot).stdout);
+      assert.equal(saved.slot, slot);
+      return saved;
+    });
+    for (const [args, copy] of [
+      [['--slot', 'demo', '--copy', '0'], false],
+      [['--copy', '1', '-s', 'demo'], true],
+      [['--copy', '0', '--slot=demo'], false],
+      [['--copy', '0', '--s=demo'], false],
+      [['--slot', 'demo', '--copy', '1'], true],
+      [['-s', 'demo', '--copy=0'], false],
+      [['--copy', '0', 'demo'], false],
+      [['demo', '--copy', '0'], false],
+      [['--no-copy', 'demo'], false],
+      [['--json', '1', '--copy', '0', '--slot', 'demo'], false],
+    ]) {
+      fs.writeFileSync(log, 'untouched');
+      const p = snap(...args);
+      assert.equal(p.status, 0, p.stderr + p.stdout);
+      const saved = JSON.parse(p.stdout);
+      assert.equal(saved.slot, 'demo', args.join(' '));
+      assert.equal(saved.copied, copy);
+      assert.equal(fs.readFileSync(log, 'utf8'), copy ? saved.markdown : 'untouched');
+    }
+    fs.writeFileSync(log, 'untouched');
+    const fallback = JSON.parse(snap('--copy', '0').stdout);
+    assert.equal(fallback.slot, 'default');
+    assert.equal(fallback.copied, false);
+    for (const args of [['--slot'], ['--slot='], ['--slot', '--copy', '0'], ['-s', '  '], ['-s', 'demo', '--slot', 'other'],
+      ['--slot', 'demo', '--', '0'], ['demo', '--slot', 'other']]) {
+      const p = snap('--copy', ...args);
+      assert.equal(p.status, 1, args.join(' '));
+      assert.match(JSON.parse(p.stdout).error, /slot/);
+    }
+    const done = run(cwd, 'done', '--slot', 'demo', '--json', '1');
+    assert.equal(done.status, 1);
+    assert.match(JSON.parse(done.stdout).error, /slot/);
+    for (const saved of [...originals, fallback]) assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), saved.markdown);
+    assert.equal(fs.readFileSync(log, 'utf8'), 'untouched');
+    assert.equal(JSON.parse(snap('--', '--slot').stdout).slot, 'slot');
+    const literal = JSON.parse(snap('--copy', '--', '0').stdout);
+    assert.equal(literal.slot, '0');
+    assert.equal(literal.copied, true);
+    assert.equal(fs.readFileSync(log, 'utf8'), literal.markdown);
   });
 
   test(entry + ' masks multiline secrets before trimming the error log to 20 lines', t => {

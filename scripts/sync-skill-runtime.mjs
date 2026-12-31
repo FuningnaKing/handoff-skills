@@ -49,6 +49,7 @@ await (async function _main() {
 
 Usage:
   node handoff.mjs snap [slot] [--title <text>] [--agent <name>] [--error-file <file>] [--copy]
+    Use --slot <name> or -s <name> in place of [slot], e.g. snap --slot 0 --copy
   node handoff.mjs recover [--json] [--preview <id> | --save <id> --confirm <code>]
   node handoff.mjs list
   node handoff.mjs verify [slot]
@@ -59,7 +60,7 @@ Usage:
 \`);
     return;
   }
-  const args = parseArgs(rest);
+  const args = parseArgs(rest, sub);
   if (!args) return;
   const { positional, flags } = args;
   const cwd = path.resolve(strFlag(flags, 'dir') || process.cwd());

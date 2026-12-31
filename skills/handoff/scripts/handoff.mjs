@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// handoff-skills v0.1.6
+// handoff-skills v0.1.7
 // Auto-generated standalone runtime for handoff-skills (zero dependencies).
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -1377,15 +1377,18 @@ function hidden(part) {
 }
 
 const CONTEXT_TAG =
-  /(?:^[ \t]*)?<(\/?)(environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
+  /(?:^[ \t]*)?<(\/?)(codex_internal(?:_context)?|agent\.goal_objective|environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
 
 // A tag in the middle of a sentence can be a literal example. Never keep
 // incomplete markup or client attachment metadata as part of an example.
 function inlineExample(text, block, role, inline) {
   const tag = text.slice(block.start, block.tagEnd).trimStart();
-  if (!tag.endsWith('>')) return false;
+  if (!tag.endsWith('>') || block.name.startsWith('codex_internal') || block.name === 'agent.goal_objective') return false;
   const bare = !block.end && tag.toLowerCase() === '<' + block.name + '>';
   const after = text.slice(block.tagEnd);
+  // An unclosed wrapper may span lines or separate text parts, even when
+  // its opener looks like a quoted example. Self-closing images are bounded.
+  if (!block.end && after.includes('\n')) return false;
   // Chinese questions can start with the tag and need no spaces around it.
   if (bare && role === 'user' && (/^[ \t]*标签[^\n]*[?？]$/.test(after) ||
       (inline && /^[ \t]*是否[^\n]+$/.test(after)))) return true;
@@ -1396,6 +1399,11 @@ function inlineExample(text, block, role, inline) {
         /\s(?:src|(?:xlink:)?href)\s*=/i.test(tag)) return true;
   }
   if (!bare) return false;
+  // An unspaced Chinese example needs cues on both sides of the literal.
+  // Never extend this exception to tool output, attachments or another line.
+  if ((block.name === 'system' || block.name === 'instructions') &&
+      /^[后时](?:[，,]|继续|请|应|需要|可以|会|如何|怎么)[^<>\n]+$/.test(after) &&
+      /(?:示例|例子)[中里](?:出现|用到)$/.test(text.slice(0, block.start))) return true;
   if (!after || /^[.,!?;:)\]，。！？、]+$/.test(after)) return true;
   if (/^[\x60'"]/.test(after) && after[0] === text[block.start - 1]) return true;
   if (!/^[ \t]+\S/.test(after)) return false;
@@ -1704,13 +1712,45 @@ async function runRecovery(args) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite', 'no-backup']);
+const BOOLEAN_FLAGS = new Set(['plain', 'json', 'copy', 'no-copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite', 'no-backup']);
 const BOOLEAN_VALUES = new Set(['true', 'false', '0', '1']);
 
-function parseArgs(argv) {
+// These commands can change a note or the clipboard. Never ignore a typo
+// (especially an unsupported preview flag) and proceed with the operation.
+const WRITE_OPTIONS = new Map([
+  ['snap', ['slot', 's', 'title', 'agent', 'goal', 'verified', 'dead-ends', 'next', 'error-file', 'copy', 'no-copy']],
+  ['check', ['fix', 'refresh-meta', 'max-tokens', 'agent', 'copy', 'no-copy']],
+  ['copy', ['plain']],
+  ['done', []],
+  ['archive', []],
+]);
+
+function writeOptionError(allowed, positional, flagNames, flags) {
+  if (positional.length && !positional[0].trim()) return 'Empty slot argument.';
+  const seen = new Set();
+  for (const key of flagNames) {
+    if (key !== 'dir' && key !== 'json' && !allowed.includes(key)) return 'Unsupported option: --' + key;
+    if (seen.has(key)) return 'Repeated option: --' + key;
+    seen.add(key);
+    // --max-tokens has its own numeric validation and error message.
+    if (!BOOLEAN_FLAGS.has(key) && key !== 'max-tokens' && flags[key] === true) {
+      return 'Missing value for --' + key;
+    }
+  }
+  if (seen.has('copy') && seen.has('no-copy')) return 'Conflicting options: --copy and --no-copy';
+}
+
+function parseArgs(argv, command) {
+  const allowed = WRITE_OPTIONS.get(command);
+  let malformed;
   const positional = [];
   const flags = Object.create(null);
   const flagNames = [];
+  // A named slot can follow the switches it disambiguates. Ignore literal
+  // arguments after "--", even if one looks like a slot option.
+  const stop = argv.indexOf('--');
+  const namedSlot = command === 'snap' && argv.slice(0, stop < 0 ? argv.length : stop)
+    .some(tok => tok === '-s' || /^--(?:slot|s)(?:=|$)/.test(tok));
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok === '--') {
@@ -1728,9 +1768,13 @@ function parseArgs(argv) {
         const boolean = BOOLEAN_FLAGS.has(key);
         // A quoted Markdown list starts with "- " and belongs to this option.
         const negativeLimit = key === 'max-tokens' && /^-(?:\d|\.\d)/.test(next);
-        // A leading numeric argument is a slot selector (read --json 1).
+        // Keep "read --json 1" as an index and "snap --json 1" as a slot.
+        // "snap --copy 0" must never opt into a clipboard write.
+        // check indexes start at 1, so 0 can only disable an action.
+        const disableCheck = command === 'check' && next === '0' && ['copy', 'fix', 'refresh-meta'].includes(key);
+        const numericSwitch = positional.length > 0 || namedSlot || (command === 'snap' && key === 'copy') || disableCheck;
         const hasValue = boolean
-          ? next === 'false' || next === 'true' || (positional.length > 0 && (next === '0' || next === '1'))
+          ? next === 'false' || next === 'true' || (numericSwitch && (next === '0' || next === '1'))
           : next && (negativeLimit || !/^-(?!\s)/.test(next));
         if (hasValue) {
           flags[key] = next;
@@ -1749,18 +1793,29 @@ function parseArgs(argv) {
       } else {
         flags[key] = true;
       }
+    } else if (allowed && tok.startsWith('-')) {
+      malformed = tok;
     } else {
       positional.push(tok);
     }
   }
   let error;
+  const slots = flagNames.filter(k => k === 'slot' || k === 's');
   if (flagNames.filter(k => k === 'dir').length > 1) error = 'Repeated option: --dir';
   else if (Object.hasOwn(flags, 'dir') && (typeof flags.dir !== 'string' || !flags.dir.trim())) {
     error = 'Missing value for --dir';
-  } else if (positional.length > 1) error = 'Unexpected extra positional argument.';
+  } else if (slots.length && command !== 'snap') {
+    error = 'Only snap accepts --slot or -s. Pass the slot as a positional argument.';
+  } else if (slots.length > 1) error = 'Repeated option: --slot';
+  else if (slots.length && !strFlag(flags, 'slot', 's')?.trim()) error = 'Missing value for --slot';
+  else if (slots.length && positional.length) {
+    error = 'Specify a slot once, either by name or with --slot.';
+  } else if (malformed) error = 'Unsupported option: ' + malformed;
+  else if (positional.length > 1) error = 'Unexpected extra positional argument.';
   else {
     const invalid = flagNames.find(k => BOOLEAN_FLAGS.has(k) && flags[k] !== true && !BOOLEAN_VALUES.has(flags[k]));
     if (invalid) error = 'Invalid value for --' + invalid;
+    else if (allowed) error = writeOptionError(allowed, positional, flagNames, flags);
   }
   if (error) {
     if (boolFlag(flags, 'json')) console.log(JSON.stringify({ ok: false, error }));
@@ -1808,6 +1863,7 @@ await (async function _main() {
 
 Usage:
   node handoff.mjs snap [slot] [--title <text>] [--agent <name>] [--error-file <file>] [--copy]
+    Use --slot <name> or -s <name> in place of [slot], e.g. snap --slot 0 --copy
   node handoff.mjs recover [--json] [--preview <id> | --save <id> --confirm <code>]
   node handoff.mjs list
   node handoff.mjs verify [slot]
@@ -1818,7 +1874,7 @@ Usage:
 `);
     return;
   }
-  const args = parseArgs(rest);
+  const args = parseArgs(rest, sub);
   if (!args) return;
   const { positional, flags } = args;
   const cwd = path.resolve(strFlag(flags, 'dir') || process.cwd());

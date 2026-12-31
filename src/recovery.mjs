@@ -101,15 +101,18 @@ function hidden(part) {
 }
 
 const CONTEXT_TAG =
-  /(?:^[ \t]*)?<(\/?)(environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
+  /(?:^[ \t]*)?<(\/?)(codex_internal(?:_context)?|agent\.goal_objective|environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
 
 // A tag in the middle of a sentence can be a literal example. Never keep
 // incomplete markup or client attachment metadata as part of an example.
 function inlineExample(text, block, role, inline) {
   const tag = text.slice(block.start, block.tagEnd).trimStart();
-  if (!tag.endsWith('>')) return false;
+  if (!tag.endsWith('>') || block.name.startsWith('codex_internal') || block.name === 'agent.goal_objective') return false;
   const bare = !block.end && tag.toLowerCase() === '<' + block.name + '>';
   const after = text.slice(block.tagEnd);
+  // An unclosed wrapper may span lines or separate text parts, even when
+  // its opener looks like a quoted example. Self-closing images are bounded.
+  if (!block.end && after.includes('\n')) return false;
   // Chinese questions can start with the tag and need no spaces around it.
   if (bare && role === 'user' && (/^[ \t]*标签[^\n]*[?？]$/.test(after) ||
       (inline && /^[ \t]*是否[^\n]+$/.test(after)))) return true;
@@ -120,6 +123,11 @@ function inlineExample(text, block, role, inline) {
         /\s(?:src|(?:xlink:)?href)\s*=/i.test(tag)) return true;
   }
   if (!bare) return false;
+  // An unspaced Chinese example needs cues on both sides of the literal.
+  // Never extend this exception to tool output, attachments or another line.
+  if ((block.name === 'system' || block.name === 'instructions') &&
+      /^[后时](?:[，,]|继续|请|应|需要|可以|会|如何|怎么)[^<>\n]+$/.test(after) &&
+      /(?:示例|例子)[中里](?:出现|用到)$/.test(text.slice(0, block.start))) return true;
   if (!after || /^[.,!?;:)\]，。！？、]+$/.test(after)) return true;
   if (/^[\x60'"]/.test(after) && after[0] === text[block.start - 1]) return true;
   if (!/^[ \t]+\S/.test(after)) return false;

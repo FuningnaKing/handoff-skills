@@ -64,6 +64,8 @@ Quick Usage:
   handoff-skills install --global              Install or update, backing up changed files
   handoff-skills install [--targets claude,codex,antigravity,cursor,copilot,agents,all]
   handoff-skills snap [slot] [--copy]          List changed or recent files without reading chats
+                                              Use --slot <name> or -s <name> in place of [slot]
+                                              Use snap --slot 0 --copy to copy a note named 0
   handoff-skills recover                       Choose a local Claude Code or Codex chat in this project
   handoff-skills recover --json                List matching sessions without showing messages
   handoff-skills recover --preview <id>        Show an excerpt and a confirmation code
@@ -123,7 +125,7 @@ function main() {
     return;
   }
 
-  const args = parseArgs(rest);
+  const args = parseArgs(rest, sub);
   if (!args) return;
   const cwd = path.resolve(strFlag(args.flags, 'dir') || process.cwd());
   const jsonOut = boolFlag(args.flags, 'json');
