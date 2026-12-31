@@ -12,6 +12,7 @@ if not exist "%~dp0bin\handoff-skills.mjs" goto extract
 if not exist "%~dp0package.json" goto extract
 if not exist "%~dp0src\installer.mjs" goto extract
 if not exist "%~dp0src\core.mjs" goto extract
+if not exist "%~dp0src\cli-args.mjs" goto extract
 if not exist "%~dp0src\recovery.mjs" goto extract
 if not exist "%~dp0src\install-windows.ps1" goto extract
 if not exist "%~dp0src\install-windows.xaml" goto extract

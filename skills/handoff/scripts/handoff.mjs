@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// handoff-skills v0.1.5
+// handoff-skills v0.1.6
 // Auto-generated standalone runtime for handoff-skills (zero dependencies).
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -93,7 +93,7 @@ const SECRET_RULES = [
   },
   {
     name: 'AUTH_HEADER_CREDENTIAL',
-    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey|Digest)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
+    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
     replace: '$1[REDACTED:AUTH_CREDENTIAL]',
   },
   {
@@ -117,8 +117,39 @@ const BARE_VALUE = /[^\r\n]+/y;
 // section breaks and new assignments so a typo cannot eat the next section.
 const CONTINUATION = /(["'])(?:\\[^\r\n]|(?!\1)[^\\\r\n]|\r?\n(?![ \t]*(?:\r?\n|#|[a-z_]\w*[ \t]*=)))*\1/iy;
 
-function redactCredentials(text, types) {
+// Digest credentials are a list of parameters. A quoted value can contain
+// commas, and older notes may have masked only the initial "username=".
+function redactDigestHeaders(text) {
+  const header = /\b(Authorization[ \t]*:[ \t]*Digest)(?=[ \t\r\n]|$)([^\r\n]*)/gi;
+  const parameter = /\r?\n[ \t]*(?:>[ \t]*)*(,[ \t]*)?[a-z][\w*-]*[ \t]*=[^\r\n]*/iy;
+  const placeholder = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>|\$\{[a-z_]\w*\})$/i;
   let count = 0;
+  let cursor = 0;
+  let result = '';
+  for (let match; (match = header.exec(text));) {
+    let value = match[2].trim();
+    // Follow only parameter lines separated by a comma (or the scheme
+    // alone on the first line), including Markdown-quoted log output.
+    for (;;) {
+      parameter.lastIndex = header.lastIndex;
+      const next = parameter.exec(text);
+      if (!next || (value && !value.endsWith(',') && !next[1])) break;
+      value = next[0].trimEnd();
+      header.lastIndex = parameter.lastIndex;
+    }
+    if (!value || placeholder.test(value)) continue;
+    result += text.slice(cursor, match.index) + match[1] + ' [REDACTED:AUTH_CREDENTIAL]';
+    cursor = header.lastIndex;
+    count++;
+  }
+  return { text: result + text.slice(cursor), count, types: count ? ['AUTH_HEADER_CREDENTIAL'] : [] };
+}
+
+function redactCredentials(text, types) {
+  const digest = redactDigestHeaders(text);
+  for (const type of digest.types) types.add(type);
+  text = digest.text;
+  let count = digest.count;
   let cursor = 0;
   let result = '';
   CREDENTIAL_PREFIX.lastIndex = 0;
@@ -395,7 +426,28 @@ function findGitRoot(cwd) {
 }
 
 function isGitDeletion(xy) {
-  return xy[1] === 'D' || xy === 'D ';
+  return (xy[1] === 'D' && xy[0] !== 'U') || xy === 'D ';
+}
+
+// Porcelain v2 reports the index modes and object IDs in the same scan as
+// the status. Only the fixed prefix is space-delimited, never the path.
+function gitStatusEntry(record, original) {
+  if (record.startsWith('? ')) return { xy: '??', rel: record.slice(2) };
+  const fields = record.split(' ');
+  const [kind, status] = fields;
+  if (!/^[12u]$/.test(kind) || !/^[.MADRCUT]{2}$/.test(status)) return null;
+  if (kind === '2' && !original) return null;
+  const xy = status.replaceAll('.', ' ');
+  const unmerged = kind === 'u';
+  const rel = fields.slice(unmerged ? 10 : kind === '2' ? 9 : 8).join(' ');
+  if (xy[0] === ' ') return { xy, rel };
+  // Unmerged entries have three stages (base, ours, theirs).
+  const modes = unmerged ? fields.slice(3, 6) : [fields[4]];
+  const ids = unmerged ? fields.slice(7, 10) : [fields[7]];
+  if (!modes.every(m => /^\d{6}$/.test(m)) || !ids.every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) return null;
+  const index = [...modes, ...ids];
+  if (original) index.push(original);
+  return { xy, rel, index: index.join(' ') };
 }
 
 /**
@@ -450,23 +502,31 @@ function collectWorkspaceSnapshot(cwd = process.cwd()) {
         .filter(Boolean)
     : [];
 
-  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall', '--', ...GIT_EXCLUSIONS]);
+  const statusRes = runGit(repoRoot, ['status', '--porcelain=v2', '-z', '-uall', '--', ...GIT_EXCLUSIONS]);
   const staged = [];
   const modified = [];
   const untracked = [];
   const gitStatus = Object.create(null);
+  const gitIndex = Object.create(null);
 
   if (!statusRes.ok) {
     markIncomplete(coverage, 'Git status unavailable.', true);
   } else {
     // Porcelain -z emits raw paths. A rename/copy is destination NUL source NUL.
     const records = statusRes.stdout.split('\0');
+    if (records.at(-1)) markIncomplete(coverage, 'Truncated Git status.', true);
     for (let i = 0; i < records.length - 1; i++) {
-      const xy = records[i].slice(0, 2);
-      const rel = records[i].slice(3);
-      if (/[RC]/.test(xy)) i++;
+      const record = records[i];
+      const original = record.startsWith('2 ') ? records[++i] : undefined;
+      const entry = gitStatusEntry(record, original);
+      if (!entry?.rel) {
+        markIncomplete(coverage, 'Unrecognized Git status record.', true);
+        continue;
+      }
+      const { xy, rel, index } = entry;
       if (rel === HANDOFF_DIR) continue;
       gitStatus[rel] = xy;
+      if (index) gitIndex[rel] = index;
       if (xy === '??') {
         untracked.push(rel);
       } else {
@@ -508,6 +568,7 @@ function collectWorkspaceSnapshot(cwd = process.cwd()) {
     untracked,
     knownFiles,
     gitStatus,
+    gitIndex,
     coverage,
     recentFiles: [],
     diffStat,
@@ -693,7 +754,9 @@ function buildHandoffDocument({
   now = new Date(),
 }) {
   const iso = now.toISOString();
-  const facts = formatFactSnapshotBlock(snap, errorLog);
+  // A tail can lose the opening line of a key, quoted value or folded header.
+  const log = redactSecrets(errorLog);
+  const facts = formatFactSnapshotBlock(snap, log.text);
   const rawDoc = [
     '---',
     `slot: ${slot}`,
@@ -723,7 +786,8 @@ function buildHandoffDocument({
     '',
   ].join('\n');
 
-  return redactSecrets(rawDoc);
+  const doc = redactSecrets(rawDoc);
+  return { text: doc.text, ...redactionSummary(doc, log) };
 }
 
 function readMetadata(file) {
@@ -737,9 +801,9 @@ function readMetadata(file) {
 
 function snapshotMetadata(snap) {
   const { vcs, root, branch, headSha, staged, modified, untracked,
-    knownFiles, gitStatus, coverage, fileHashes } = snap;
+    knownFiles, gitStatus, gitIndex, coverage, fileHashes } = snap;
   return { vcs, root, branch, headSha, staged, modified, untracked,
-    knownFiles, gitStatus, coverage, fileHashes };
+    knownFiles, gitStatus, gitIndex, coverage, fileHashes };
 }
 
 function redactionSummary(...results) {
@@ -820,6 +884,28 @@ function createOrUpdateHandoff(options = {}) {
   };
 }
 
+// A user may edit just one of the two titles. Remember both fingerprints
+// while they disagree so a second refresh does not switch back to the old one.
+function documentTitle(content, meta, slot) {
+  const header = content.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/)?.[1];
+  const scalar = header?.match(/^title:[ \t]*("[^\r\n]*")[ \t]*$/m)?.[1];
+  let front;
+  if (scalar) {
+    try { front = JSON.parse(scalar).trim(); } catch { /* fall back to the heading */ }
+  }
+  const heading = content.match(/^#[ \t]+Handoff:[ \t]*([^\r\n]+)$/m)?.[1].trim();
+  if (!heading || !front || heading === front) {
+    return { title: redactSecrets(heading || front || meta?.title || slot).text };
+  }
+  const fingerprint = value => crypto.createHash('sha256').update(value).digest('hex');
+  const titleFields = { heading: fingerprint(heading), front: fingerprint(front) };
+  const previous = meta?.titleFields;
+  const sameHeading = previous ? previous.heading === titleFields.heading : heading === meta?.title;
+  const sameFront = previous ? previous.front === titleFields.front : front === meta?.title;
+  const useFront = sameHeading && (!sameFront || meta?.title === front);
+  return { title: redactSecrets(useFront ? front : heading).text, titleFields };
+}
+
 /**
  * Lists all active handoff slots in a workspace sorted by most recently updated.
  */
@@ -838,12 +924,11 @@ function listHandoffSlots(cwd = process.cwd()) {
     const meta = readMetadata(metaPath);
     const stat = fs.statSync(mdPath);
     const content = fs.readFileSync(mdPath, 'utf8');
-    const titleMatch = content.match(/^#\s+Handoff:\s*(.+)$/m);
     const parsedMs = typeof meta?.updatedAt === 'string' ? Date.parse(meta.updatedAt) : NaN;
     const validMetaTime = Number.isFinite(parsedMs);
     items.push({
       slot,
-      title: redactSecrets(meta?.title || (titleMatch ? titleMatch[1].trim() : slot)).text,
+      title: documentTitle(content, meta, slot).title,
       updatedAt: validMetaTime ? meta.updatedAt : stat.mtime.toISOString(),
       updatedMs: validMetaTime ? parsedMs : stat.mtimeMs,
       branch: meta?.branch || null,
@@ -995,6 +1080,14 @@ function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
         continue;
       }
       const after = git ? current.gitStatus[rel] : null;
+      if (before && before === after && Object.hasOwn(current.gitIndex, rel)) {
+        if (!Object.hasOwn(meta.gitIndex || {}, rel) || typeof meta.gitIndex[rel] !== 'string') {
+          gaps.add('Missing prior Git index fingerprint. Review staged files before running check --refresh-meta.');
+        } else if (meta.gitIndex[rel] !== current.gitIndex[rel]) {
+          changedFiles.push(rel);
+          continue;
+        }
+      }
       if (after && isGitDeletion(after)) {
         if (!before) {
           if (Object.hasOwn(prevHashes, rel)) deletedFiles.push(rel);
@@ -1072,7 +1165,7 @@ function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) 
     const snap = collectWorkspaceSnapshot(cwd);
     const refreshed = {
       slot: target.slot,
-      title: target.title,
+      ...documentTitle(content, meta, target.slot),
       agent: redactSecrets(options.agent || 'agent').text,
       updatedAt: new Date().toISOString(),
       ...snapshotMetadata(snap),
@@ -1283,27 +1376,89 @@ function hidden(part) {
     part?.hidden || part?.phase === 'analysis' || part?.channel === 'analysis';
 }
 
-// Unambiguous client-injected tags vs generic wrapper tags that must form a
-// line-anchored block so inline dev prose like `<command>` or `<image ...>`
-// is preserved during recovery.
-const INJECTED_CLIENT_CONTEXT =
-  /(?:^|\n)[ \t]*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file)(?:[\s>]|$)/i;
-const INJECTED_GENERIC_BLOCK =
-  /(?:^|\n)[ \t]*<(instructions|system|image|attachment|think(?:ing)?)(?:[ \t][^>\n]*)?>[\s\S]*?<\/\1>|^<(?:image|attachment)(?:[ \t][^>\n]*)?\/?>$/i;
+const CONTEXT_TAG =
+  /(?:^[ \t]*)?<(\/?)(environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
 
-function cleanText(text) {
+// A tag in the middle of a sentence can be a literal example. Never keep
+// incomplete markup or client attachment metadata as part of an example.
+function inlineExample(text, block, role, inline) {
+  const tag = text.slice(block.start, block.tagEnd).trimStart();
+  if (!tag.endsWith('>')) return false;
+  const bare = !block.end && tag.toLowerCase() === '<' + block.name + '>';
+  const after = text.slice(block.tagEnd);
+  // Chinese questions can start with the tag and need no spaces around it.
+  if (bare && role === 'user' && (/^[ \t]*标签[^\n]*[?？]$/.test(after) ||
+      (inline && /^[ \t]*是否[^\n]+$/.test(after)))) return true;
+  if (!inline) return false;
+  if (block.name === 'image' || block.name === 'attachment') {
+    if (/\s(?:name|path)\s*=/i.test(tag)) return false;
+    if (block.name === 'image' && (!block.end || block.end === block.tagEnd) &&
+        /\s(?:src|(?:xlink:)?href)\s*=/i.test(tag)) return true;
+  }
+  if (!bare) return false;
+  if (!after || /^[.,!?;:)\]，。！？、]+$/.test(after)) return true;
+  if (/^[\x60'"]/.test(after) && after[0] === text[block.start - 1]) return true;
+  if (!/^[ \t]+\S/.test(after)) return false;
+  // Generic tag names also occur in ordinary prose. For client-specific
+  // wrappers only accept an unquoted mention in a user's question.
+  if (['image', 'attachment', 'system', 'instructions'].includes(block.name)) return true;
+  return role === 'user' && (/^think(?:ing)?$/.test(block.name) || /^[^\n]*[?？]$/.test(after));
+}
+
+function cleanText(text, role) {
   const clean = stripVTControlCharacters(text).replace(/\r\n?|\u2028|\u2029/g, '\n')
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').trim();
-  // Reject injected client context even when a visible turn has other blocks.
-  if (INJECTED_CLIENT_CONTEXT.test(clean) || INJECTED_GENERIC_BLOCK.test(clean)) return '';
-  return clean;
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/^[ \t]*# AGENTS\.md instructions[^\n]*\n(?=\s*<instructions[ \t>])/gim, '')
+    .replace(/^[ \t]*# AGENTS\.md instructions[\s\S]*/im, '').trim();
+
+  // Pair wrappers before removing them: a tool result can contain another
+  // result, and a lone inline tag can just be part of a technical question.
+  const open = new Map();
+  const blocks = [];
+  for (const tag of clean.matchAll(CONTEXT_TAG)) {
+    const name = tag[2].toLowerCase();
+    const end = tag.index + tag[0].length;
+    if (tag[1]) {
+      const block = open.get(name)?.pop();
+      if (block) block.end = end;
+      continue;
+    }
+    const block = { start: tag.index, name, tagEnd: end };
+    blocks.push(block);
+    if (tag[0].endsWith('/>')) block.end = end;
+    else {
+      if (!open.has(name)) open.set(name, []);
+      open.get(name).push(block);
+    }
+  }
+  let cursor = 0;
+  let visible = '';
+  for (const block of blocks) {
+    if (block.start < cursor) continue;
+    const lineStart = !block.start || clean[block.start - 1] === '\n';
+    const inline = !lineStart && /\S/.test(clean.slice(cursor, block.start));
+    if (inlineExample(clean, block, role, inline)) continue;
+    visible += clean.slice(cursor, block.start);
+    // An unterminated attachment can contain private data through message end.
+    cursor = block.end ?? clean.length;
+    if (lineStart && clean[cursor] === '\n') cursor++;
+  }
+  return (visible + clean.slice(cursor)).trim();
 }
 
 function visibleText(content, allowed) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.filter(b => allowed.includes(b?.type) && !hidden(b) && typeof b.text === 'string')
-    .map(b => cleanText(b.text)).filter(Boolean).join('\n');
+  const parts = content.filter(b => allowed.includes(b?.type) && !hidden(b) && typeof b.text === 'string')
+    // A wrapper and its private body can be split over several text parts.
+    // Clean once in appendMessage after checking the combined size.
+    .map(b => b.text).filter(Boolean);
+  // Codex also emits a numbered placeholder as a whole text part. Preserve
+  // real openers if there is a matching image body in the message.
+  if (!parts.some(part => /<\/image\b/i.test(part))) {
+    return parts.filter(part => !/^\s*<image name="\[Image #\d+\]">\s*$/i.test(part)).join('\n');
+  }
+  return parts.join('\n');
 }
 
 function chatMessage(row, source) {
@@ -1337,7 +1492,7 @@ function appendMessage(state, role, text) {
   if (typeof text !== 'string' || !text) return;
   // Discard oversized text as a whole. Never feed partial keys to the redactor.
   if (text.length > 64000) { state.skipped++; return; }
-  let clean = cleanText(text);
+  let clean = cleanText(text, role);
   if (!clean) return;
   clean = redactSecrets(clean).text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, '[REDACTED:PEM_PRIVATE_KEY]');
   // Codex can log the same turn as an event, completed item and response.
@@ -1549,39 +1704,86 @@ async function runRecovery(args) {
   }
 }
 
+const BOOLEAN_FLAGS = new Set(['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite', 'no-backup']);
+const BOOLEAN_VALUES = new Set(['true', 'false', '0', '1']);
 
-// --- Self-contained Skill CLI Runner (auto-generated by scripts/sync-skill-runtime.mjs) ---
-function _parseArgs(argv) {
+function parseArgs(argv) {
   const positional = [];
-  const flags = {};
+  const flags = Object.create(null);
+  const flagNames = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
-    if (tok === '--') { positional.push(...argv.slice(i + 1)); break; }
+    if (tok === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
     if (tok.startsWith('--')) {
       const eq = tok.indexOf('=');
-      if (eq !== -1) flags[tok.slice(2, eq)] = tok.slice(eq + 1);
-      else {
+      flagNames.push(tok.slice(2, eq === -1 ? undefined : eq));
+      if (eq !== -1) {
+        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
+      } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
-        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta'].includes(key);
+        const boolean = BOOLEAN_FLAGS.has(key);
         // A quoted Markdown list starts with "- " and belongs to this option.
-        const hasValue = boolean ? next === 'false' || next === 'true' : next && !/^-(?!\s)/.test(next);
-        if (hasValue) { flags[key] = next; i++; }
-        else flags[key] = true;
+        const negativeLimit = key === 'max-tokens' && /^-(?:\d|\.\d)/.test(next);
+        // A leading numeric argument is a slot selector (read --json 1).
+        const hasValue = boolean
+          ? next === 'false' || next === 'true' || (positional.length > 0 && (next === '0' || next === '1'))
+          : next && (negativeLimit || !/^-(?!\s)/.test(next));
+        if (hasValue) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
       }
     } else if (tok.startsWith('-') && tok.length === 2) {
       const key = tok.slice(1);
+      flagNames.push(key);
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) { flags[key] = next; i++; }
-      else flags[key] = true;
+      if (next && !next.startsWith('-')) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
     } else {
       positional.push(tok);
     }
   }
-  return { positional, flags };
+  let error;
+  if (flagNames.filter(k => k === 'dir').length > 1) error = 'Repeated option: --dir';
+  else if (Object.hasOwn(flags, 'dir') && (typeof flags.dir !== 'string' || !flags.dir.trim())) {
+    error = 'Missing value for --dir';
+  } else if (positional.length > 1) error = 'Unexpected extra positional argument.';
+  else {
+    const invalid = flagNames.find(k => BOOLEAN_FLAGS.has(k) && flags[k] !== true && !BOOLEAN_VALUES.has(flags[k]));
+    if (invalid) error = 'Invalid value for --' + invalid;
+  }
+  if (error) {
+    if (boolFlag(flags, 'json')) console.log(JSON.stringify({ ok: false, error }));
+    else console.error(error);
+    process.exitCode = 1;
+    return null;
+  }
+  return { positional, flags, flagNames };
 }
-const _str = (f, ...ks) => { for (const k of ks) if (typeof f[k] === 'string') return f[k]; return undefined; };
-const _bool = (f, ...ks) => ks.some((k) => f[k] === true || f[k] === 'true');
+
+function strFlag(flags, ...keys) {
+  for (const k of keys) {
+    if (typeof flags[k] === 'string') return flags[k];
+  }
+  return undefined;
+}
+
+function boolFlag(flags, ...keys) {
+  return keys.some((k) => flags[k] === true || flags[k] === 'true' || flags[k] === '1');
+}
+
+
+// --- Self-contained Skill CLI Runner (auto-generated by scripts/sync-skill-runtime.mjs) ---
 function _age(ms) {
   const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (s < 60) return s + 's ago';
@@ -1616,9 +1818,11 @@ Usage:
 `);
     return;
   }
-  const { positional, flags } = _parseArgs(rest);
-  const cwd = path.resolve(_str(flags, 'dir') || process.cwd());
-  const jsonOut = _bool(flags, 'json');
+  const args = parseArgs(rest);
+  if (!args) return;
+  const { positional, flags } = args;
+  const cwd = path.resolve(strFlag(flags, 'dir') || process.cwd());
+  const jsonOut = boolFlag(flags, 'json');
 
   if (sub === 'snap') {
     const rawErrorFile = flags['error-file'];
@@ -1638,16 +1842,16 @@ Usage:
     }
     const res = createOrUpdateHandoff({
       cwd,
-      slot: positional[0] || _str(flags, 'slot', 's'),
-      title: _str(flags, 'title'),
-      agent: _str(flags, 'agent') || 'agent',
-      goal: _str(flags, 'goal') || '',
-      verified: _str(flags, 'verified') || '',
-      deadEnds: _str(flags, 'dead-ends') || '',
-      nextSteps: _str(flags, 'next') || '',
+      slot: positional[0] || strFlag(flags, 'slot', 's'),
+      title: strFlag(flags, 'title'),
+      agent: strFlag(flags, 'agent') || 'agent',
+      goal: strFlag(flags, 'goal') || '',
+      verified: strFlag(flags, 'verified') || '',
+      deadEnds: strFlag(flags, 'dead-ends') || '',
+      nextSteps: strFlag(flags, 'next') || '',
       errorLog,
     });
-    const wantCopy = _bool(flags, 'copy');
+    const wantCopy = boolFlag(flags, 'copy');
     const copied = wantCopy ? copyToClipboard(res.markdown) : false;
     if (wantCopy && !copied) {
       process.exitCode = 1;
@@ -1697,10 +1901,10 @@ Usage:
       }
     }
     const res = checkHandoffFile(cwd, positional[0], {
-      fix: _bool(flags, 'fix'),
-      refreshMeta: _bool(flags, 'refresh-meta'),
+      fix: boolFlag(flags, 'fix'),
+      refreshMeta: boolFlag(flags, 'refresh-meta'),
       maxTokens,
-      agent: _str(flags, 'agent') || 'agent',
+      agent: strFlag(flags, 'agent') || 'agent',
     });
     if (!res.ok && res.resolution) {
       if (jsonOut) console.log(JSON.stringify(res, null, 2));
@@ -1708,7 +1912,7 @@ Usage:
       else console.error('No matching handoff slot found.');
       process.exit(2);
     }
-    const wantCopy = _bool(flags, 'copy');
+    const wantCopy = boolFlag(flags, 'copy');
     const blockedCopy = wantCopy && !res.ok;
     const copied = wantCopy && res.ok ? copyToClipboard(res.content) : false;
     if (wantCopy && !blockedCopy && !copied) {
@@ -1733,7 +1937,7 @@ Usage:
       else console.error('No matching handoff slot found.');
       process.exit(2);
     }
-    const safe = readHandoffContent(resolved.slot.mdPath, _bool(flags, 'plain'));
+    const safe = readHandoffContent(resolved.slot.mdPath, boolFlag(flags, 'plain'));
     if (sub === 'copy') {
       const ok = copyToClipboard(safe.text);
       if (!ok) process.exitCode = 1;

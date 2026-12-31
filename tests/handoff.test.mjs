@@ -735,6 +735,92 @@ test('title and agent are sanitized in API, sidecar, lists and legacy metadata r
   clean(fs.readFileSync(saved.metaPath, 'utf8'));
 });
 
+test('refresh picks up edited Markdown titles and keeps them searchable on subsequent reads', t => {
+  for (const field of ['both', 'heading', 'front matter']) {
+    const cwd = workspace(t);
+    const saved = createOrUpdateHandoff({ cwd, slot: 'plan', title: 'Old title' });
+    const edited = saved.markdown.split('\n').map(line => {
+      if (field === 'heading' && !line.startsWith('# ')) return line;
+      if (field === 'front matter' && !line.startsWith('title:')) return line;
+      return line.replace('Old title', 'New title');
+    }).join('\n');
+    fs.writeFileSync(saved.mdPath, edited);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(checkHandoffFile(cwd, 'plan', { refreshMeta: true }).ok, true);
+      assert.equal(JSON.parse(fs.readFileSync(saved.metaPath)).title, 'New title', field);
+      assert.equal(listHandoffSlots(cwd)[0].title, 'New title', field);
+      assert.equal(verifyHandoffDrift(cwd, 'New title').status, 'CLEAN', field);
+      assert.equal(resolveSlotForPickup(cwd, 'Old title').status, 'not_found', field);
+    }
+    assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), edited);
+  }
+});
+
+test('Git detects a changed index even when the working file and MM status stay identical', t => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  const file = path.join(cwd, 'app.js');
+  const stage = value => {
+    fs.writeFileSync(file, value);
+    execFileSync('git', ['add', 'app.js'], { cwd, windowsHide: true });
+    fs.writeFileSync(file, 'working copy');
+  };
+  stage('first');
+  const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  stage('second');
+  const result = verifyHandoffDrift(cwd);
+  assert.equal(result.status, 'DRIFTED');
+  assert.deepEqual(result.changedFiles, ['app.js']);
+  delete saved.meta.gitIndex;
+  fs.writeFileSync(saved.metaPath, JSON.stringify(saved.meta));
+  assert.equal(verifyHandoffDrift(cwd).status, 'PARTIAL');
+  checkHandoffFile(cwd, 'plan', { refreshMeta: true });
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+});
+
+test('Git compares the staged file even when the working copy remains deleted', t => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  const file = path.join(cwd, 'app.js');
+  const stageAndDelete = value => {
+    fs.writeFileSync(file, value);
+    execFileSync('git', ['add', 'app.js'], { cwd, windowsHide: true });
+    fs.unlinkSync(file);
+  };
+  stageAndDelete('first');
+  const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+  assert.equal(saved.meta.gitStatus['app.js'], 'MD');
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  stageAndDelete('second');
+  const changed = verifyHandoffDrift(cwd);
+  assert.deepEqual(changed.changedFiles, ['app.js']);
+  assert.deepEqual(changed.deletedFiles, []);
+});
+
+test('Git tracks unmerged index stages independently of working file content', t => {
+  const cwd = workspace(t);
+  initGitRepo(cwd);
+  const git = (args, input) => execFileSync('git', args, {
+    cwd, input, encoding: 'utf8', windowsHide: true,
+  }).trim();
+  const blob = text => git(['hash-object', '-w', '--stdin'], text);
+  const base = git(['rev-parse', 'HEAD:app.js']);
+  const ours = blob('ours');
+  const conflict = theirs => git(['update-index', '--index-info'], [
+    '0 ' + '0'.repeat(base.length) + '\tapp.js',
+    '100644 ' + base + ' 1\tapp.js',
+    '100644 ' + ours + ' 2\tapp.js',
+    '100644 ' + blob(theirs) + ' 3\tapp.js',
+  ].join('\n') + '\n');
+  conflict('first');
+  const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+  assert.equal(saved.meta.gitStatus['app.js'], 'UU');
+  assert.equal(verifyHandoffDrift(cwd).status, 'CLEAN');
+  conflict('second');
+  assert.deepEqual(verifyHandoffDrift(cwd).changedFiles, ['app.js']);
+});
+
 test('Git verifies non-ASCII filenames, staged renames, deletions and restored files', (t) => {
   const cwd = workspace(t);
   initGitRepo(cwd);
@@ -1318,10 +1404,12 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     for (const item of ['bin', 'src', 'skills', 'package.json']) {
       fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
-    const recovery = path.join(cwd, 'src', 'recovery.mjs');
-    fs.renameSync(recovery, recovery + '.missing');
-    assert.match(run({ ...env, PATH: system32 }).stdout, /Extract the entire ZIP/);
-    fs.renameSync(recovery + '.missing', recovery);
+    for (const module of ['recovery.mjs', 'cli-args.mjs']) {
+      const file = path.join(cwd, 'src', module);
+      fs.renameSync(file, file + '.missing');
+      assert.match(run({ ...env, PATH: system32 }).stdout, /Extract the entire ZIP/);
+      fs.renameSync(file + '.missing', file);
+    }
     const missing = run({ ...env, PATH: system32 });
     assert.equal(missing.status, 1);
     assert.match(missing.stdout, /Install Node.js LTS/);
@@ -1451,6 +1539,122 @@ test('redacts Authorization Basic/Token/ApiKey, npm/hf tokens and URI passwords 
   assert.equal(redactSecrets(first.text).count, 0);
 });
 
+test('Digest redaction covers the entire header, folded parameters and quoted titles', () => {
+  const masked = 'Authorization: Digest [REDACTED:AUTH_CREDENTIAL]';
+  const header = 'Authorization: Digest username="demo, user", realm="example", nonce="TEST_NONCE", uri="/test", response="TEST_RESPONSE"';
+  for (const [input, expected] of [
+    [header, masked],
+    ['> ' + header.replace(', nonce=', ',\r\n>   nonce=') + '\r\n> Next line', '> ' + masked + '\r\n> Next line'],
+    ['aUthOrization: dIGEst username="demo",\n  response="TEST_RESPONSE"\nDone', 'aUthOrization: dIGEst [REDACTED:AUTH_CREDENTIAL]\nDone'],
+    ['title: ' + JSON.stringify(header), 'title: ' + JSON.stringify(masked)],
+  ]) {
+    const result = redactSecrets(input);
+    assert.equal(result.text, expected);
+    assert.equal(result.count, 1);
+    assert.deepEqual(result.types, ['AUTH_HEADER_CREDENTIAL']);
+    assert.deepEqual(redactSecrets(result.text), { text: expected, count: 0, types: [] });
+  }
+  for (const placeholder of ['<your-credentials>', '${API_TOKEN}', '[REDACTED:AUTH_CREDENTIAL]']) {
+    const text = 'Authorization: Digest ' + placeholder + '\n  unrelated=keep';
+    assert.deepEqual(redactSecrets(text), { text, count: 0, types: [] });
+  }
+});
+
+for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+  const script = fileURLToPath(new URL('../' + entry, import.meta.url));
+  const run = (cwd, ...args) => spawnSync(process.execPath, [script, ...args], {
+    cwd, encoding: 'utf8', windowsHide: true,
+  });
+
+  test(entry + ' rejects missing or repeated --dir before archiving the current slot', t => {
+    const cwd = workspace(t);
+    const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+    for (const args of [['--dir'], ['--dir='], ['--dir', '  '], ['--dir', '--dir=.']]) {
+      const result = run(cwd, 'done', 'plan', ...args, '--json');
+      assert.equal(result.status, 1, args.join(' '));
+      assert.match(JSON.parse(result.stdout).error, /--dir/);
+      assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), saved.markdown);
+      assert.ok(fs.existsSync(saved.metaPath));
+    }
+    assert.equal(run(cwd, 'done', 'plan', '--json').status, 0);
+  });
+
+  test(entry + ' respects numeric boolean values without consuming a leading slot index', t => {
+    const cwd = workspace(t);
+    const saved = createOrUpdateHandoff({ cwd, slot: 'plan' });
+    fs.appendFileSync(saved.mdPath, '\nPASSWORD=TEST_ONLY\n');
+    const original = fs.readFileSync(saved.mdPath, 'utf8');
+    const meta = fs.readFileSync(saved.metaPath, 'utf8');
+    for (const args of [['--fix', '0'], ['--fix=0'], ['--fix', 'false'], ['--fix', 'maybe']]) {
+      const result = run(cwd, 'check', 'plan', ...args, '--json');
+      assert.equal(result.status, 1);
+      assert.equal(JSON.parse(result.stdout).ok, false);
+      assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), original);
+    }
+    const fixed = run(cwd, 'check', 'plan', '--fix=1', '--refresh-meta', '0', '--json');
+    assert.equal(fixed.status, 0, fixed.stdout);
+    assert.equal(JSON.parse(fixed.stdout).secretsFixed, 1);
+    assert.equal(fs.readFileSync(saved.metaPath, 'utf8'), meta);
+    createOrUpdateHandoff({ cwd, slot: 'earlier', now: new Date(1000) });
+    assert.equal(JSON.parse(run(cwd, 'read', '--json', '1').stdout).slot.slot, 'plan');
+  });
+
+  test(entry + ' masks multiline secrets before trimming the error log to 20 lines', t => {
+    const cwd = workspace(t);
+    const log = path.join(cwd, 'run.log');
+    for (const [start, end, type] of [
+      ['-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----', 'PEM_PRIVATE_KEY'],
+      ['DB_PASSWORD="start', 'finish"', 'QUOTED_SECRET'],
+    ]) {
+      fs.writeFileSync(log, [start, ...Array(18).fill('PRIVATE_TEST_DATA'), end, 'after-log'].join('\r\n'));
+      const result = run(cwd, 'snap', 'log', '--error-file', log, '--json');
+      assert.equal(result.status, 0);
+      const note = JSON.parse(result.stdout);
+      assert.doesNotMatch(result.stdout, /PRIVATE_TEST_DATA/);
+      assert.doesNotMatch(fs.readFileSync(note.mdPath, 'utf8'), /PRIVATE_TEST_DATA/);
+      assert.match(note.markdown, /> after-log/);
+      assert.equal(note.secretsRedacted, 1);
+      assert.deepEqual(note.redactedTypes, [type]);
+      assert.equal(checkHandoffFile(cwd, 'log').secretsFound, 0);
+    }
+  });
+}
+
+test('snap masks Digest before taking the log tail and check repairs old partial redactions', t => {
+  const cwd = workspace(t);
+  const script = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const log = path.join(cwd, 'run.log');
+  fs.writeFileSync(log, ['Authorization: Digest username="demo",', '  response="TEST_RESPONSE"',
+    ...Array(18).fill('trace'), 'end of log'].join('\n'));
+  const saved = JSON.parse(execFileSync(process.execPath, [script, 'snap', 'digest', '--error-file', log, '--no-copy', '--json'],
+    { cwd, encoding: 'utf8', windowsHide: true }));
+  assert.doesNotMatch(saved.markdown, /demo|TEST_RESPONSE/);
+  assert.match(saved.markdown, /> end of log/);
+  assert.ok(saved.secretsRedacted > 0);
+  fs.appendFileSync(saved.mdPath, '> Authorization: Digest [REDACTED:AUTH_CREDENTIAL]"demo", realm="example",\n>   nonce="TEST_NONCE"\n> Next line\n');
+  const report = checkHandoffFile(cwd, 'digest');
+  assert.equal(report.ok, false);
+  assert.equal(report.secretsFound, 1);
+  assert.equal(checkHandoffFile(cwd, 'digest', { fix: true }).secretsFixed, 1);
+  const repaired = fs.readFileSync(saved.mdPath, 'utf8');
+  assert.doesNotMatch(repaired, /demo|TEST_NONCE|example/);
+  assert.match(repaired, /> Authorization: Digest \[REDACTED:AUTH_CREDENTIAL\]\n> Next line/);
+  assert.equal(checkHandoffFile(cwd, 'digest').secretsFound, 0);
+});
+
+test('the npm package includes both installer screenshots referenced by the READMEs', () => {
+  const cwd = fileURLToPath(new URL('../', import.meta.url));
+  const [command, ...args] = process.env.npm_execpath
+    ? [process.execPath, process.env.npm_execpath]
+    : process.platform === 'win32' ? ['cmd.exe', '/d', '/c', 'npm.cmd'] : ['npm'];
+  const [pkg] = JSON.parse(execFileSync(command, [...args, 'pack', '--dry-run', '--json', '--ignore-scripts'],
+    { cwd, encoding: 'utf8', windowsHide: true }));
+  for (const readme of ['README.md', 'README.zh-CN.md']) {
+    const [, image] = fs.readFileSync(path.join(cwd, readme), 'utf8').match(/<img src="\.\/(docs\/installer-[a-z]+\.png)"/);
+    assert.equal(pkg.files.find(f => f.path === image)?.size, fs.statSync(path.join(cwd, image)).size, image);
+  }
+});
+
 test('error-file validation, max-tokens validation, malformed meta timestamps, Chinese headings and standalone --help', (t) => {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const cwd = workspace(t);
@@ -1492,11 +1696,11 @@ test('error-file validation, max-tokens validation, malformed meta timestamps, C
     assert.match(JSON.parse(good.stdout).markdown, /Error: failed cleanly/);
 
     // Invalid --max-tokens values fail cleanly
-    for (const badArgs of [['check', 'good-err', '--max-tokens', 'abc'], ['check', 'good-err', '--max-tokens', '0'], ['check', 'good-err', '--max-tokens']]) {
-      const res = run(...badArgs, '--json');
-      assert.equal(res.status, 1, `${entry} ${badArgs.join(' ')}`);
+    for (const value of ['abc', '0', '-1', '-0.5', undefined]) {
+      const res = run('check', 'good-err', '--max-tokens', ...(value ? [value] : []), '--json');
+      assert.equal(res.status, 1, entry);
       assert.equal(JSON.parse(res.stdout).ok, false);
-      assert.match(JSON.parse(res.stdout).error, /max-tokens/i);
+      assert.equal(JSON.parse(res.stdout).error, 'Invalid --max-tokens value: ' + (value ?? '(missing)') + '. Expected a positive number.');
     }
   }
 

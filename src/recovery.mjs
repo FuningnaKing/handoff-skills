@@ -100,27 +100,89 @@ function hidden(part) {
     part?.hidden || part?.phase === 'analysis' || part?.channel === 'analysis';
 }
 
-// Unambiguous client-injected tags vs generic wrapper tags that must form a
-// line-anchored block so inline dev prose like `<command>` or `<image ...>`
-// is preserved during recovery.
-const INJECTED_CLIENT_CONTEXT =
-  /(?:^|\n)[ \t]*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file)(?:[\s>]|$)/i;
-const INJECTED_GENERIC_BLOCK =
-  /(?:^|\n)[ \t]*<(instructions|system|image|attachment|think(?:ing)?)(?:[ \t][^>\n]*)?>[\s\S]*?<\/\1>|^<(?:image|attachment)(?:[ \t][^>\n]*)?\/?>$/i;
+const CONTEXT_TAG =
+  /(?:^[ \t]*)?<(\/?)(environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|instructions|system|image|attachment|think(?:ing)?)(?:\s[^<>]*)?(?:\/?>|$)/gim;
 
-function cleanText(text) {
+// A tag in the middle of a sentence can be a literal example. Never keep
+// incomplete markup or client attachment metadata as part of an example.
+function inlineExample(text, block, role, inline) {
+  const tag = text.slice(block.start, block.tagEnd).trimStart();
+  if (!tag.endsWith('>')) return false;
+  const bare = !block.end && tag.toLowerCase() === '<' + block.name + '>';
+  const after = text.slice(block.tagEnd);
+  // Chinese questions can start with the tag and need no spaces around it.
+  if (bare && role === 'user' && (/^[ \t]*标签[^\n]*[?？]$/.test(after) ||
+      (inline && /^[ \t]*是否[^\n]+$/.test(after)))) return true;
+  if (!inline) return false;
+  if (block.name === 'image' || block.name === 'attachment') {
+    if (/\s(?:name|path)\s*=/i.test(tag)) return false;
+    if (block.name === 'image' && (!block.end || block.end === block.tagEnd) &&
+        /\s(?:src|(?:xlink:)?href)\s*=/i.test(tag)) return true;
+  }
+  if (!bare) return false;
+  if (!after || /^[.,!?;:)\]，。！？、]+$/.test(after)) return true;
+  if (/^[\x60'"]/.test(after) && after[0] === text[block.start - 1]) return true;
+  if (!/^[ \t]+\S/.test(after)) return false;
+  // Generic tag names also occur in ordinary prose. For client-specific
+  // wrappers only accept an unquoted mention in a user's question.
+  if (['image', 'attachment', 'system', 'instructions'].includes(block.name)) return true;
+  return role === 'user' && (/^think(?:ing)?$/.test(block.name) || /^[^\n]*[?？]$/.test(after));
+}
+
+function cleanText(text, role) {
   const clean = stripVTControlCharacters(text).replace(/\r\n?|\u2028|\u2029/g, '\n')
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').trim();
-  // Reject injected client context even when a visible turn has other blocks.
-  if (INJECTED_CLIENT_CONTEXT.test(clean) || INJECTED_GENERIC_BLOCK.test(clean)) return '';
-  return clean;
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/^[ \t]*# AGENTS\.md instructions[^\n]*\n(?=\s*<instructions[ \t>])/gim, '')
+    .replace(/^[ \t]*# AGENTS\.md instructions[\s\S]*/im, '').trim();
+
+  // Pair wrappers before removing them: a tool result can contain another
+  // result, and a lone inline tag can just be part of a technical question.
+  const open = new Map();
+  const blocks = [];
+  for (const tag of clean.matchAll(CONTEXT_TAG)) {
+    const name = tag[2].toLowerCase();
+    const end = tag.index + tag[0].length;
+    if (tag[1]) {
+      const block = open.get(name)?.pop();
+      if (block) block.end = end;
+      continue;
+    }
+    const block = { start: tag.index, name, tagEnd: end };
+    blocks.push(block);
+    if (tag[0].endsWith('/>')) block.end = end;
+    else {
+      if (!open.has(name)) open.set(name, []);
+      open.get(name).push(block);
+    }
+  }
+  let cursor = 0;
+  let visible = '';
+  for (const block of blocks) {
+    if (block.start < cursor) continue;
+    const lineStart = !block.start || clean[block.start - 1] === '\n';
+    const inline = !lineStart && /\S/.test(clean.slice(cursor, block.start));
+    if (inlineExample(clean, block, role, inline)) continue;
+    visible += clean.slice(cursor, block.start);
+    // An unterminated attachment can contain private data through message end.
+    cursor = block.end ?? clean.length;
+    if (lineStart && clean[cursor] === '\n') cursor++;
+  }
+  return (visible + clean.slice(cursor)).trim();
 }
 
 function visibleText(content, allowed) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.filter(b => allowed.includes(b?.type) && !hidden(b) && typeof b.text === 'string')
-    .map(b => cleanText(b.text)).filter(Boolean).join('\n');
+  const parts = content.filter(b => allowed.includes(b?.type) && !hidden(b) && typeof b.text === 'string')
+    // A wrapper and its private body can be split over several text parts.
+    // Clean once in appendMessage after checking the combined size.
+    .map(b => b.text).filter(Boolean);
+  // Codex also emits a numbered placeholder as a whole text part. Preserve
+  // real openers if there is a matching image body in the message.
+  if (!parts.some(part => /<\/image\b/i.test(part))) {
+    return parts.filter(part => !/^\s*<image name="\[Image #\d+\]">\s*$/i.test(part)).join('\n');
+  }
+  return parts.join('\n');
 }
 
 function chatMessage(row, source) {
@@ -154,7 +216,7 @@ function appendMessage(state, role, text) {
   if (typeof text !== 'string' || !text) return;
   // Discard oversized text as a whole. Never feed partial keys to the redactor.
   if (text.length > 64000) { state.skipped++; return; }
-  let clean = cleanText(text);
+  let clean = cleanText(text, role);
   if (!clean) return;
   clean = redactSecrets(clean).text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, '[REDACTED:PEM_PRIVATE_KEY]');
   // Codex can log the same turn as an event, completed item and response.

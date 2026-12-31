@@ -87,7 +87,7 @@ const SECRET_RULES = [
   },
   {
     name: 'AUTH_HEADER_CREDENTIAL',
-    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey|Digest)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
+    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
     replace: '$1[REDACTED:AUTH_CREDENTIAL]',
   },
   {
@@ -111,8 +111,39 @@ const BARE_VALUE = /[^\r\n]+/y;
 // section breaks and new assignments so a typo cannot eat the next section.
 const CONTINUATION = /(["'])(?:\\[^\r\n]|(?!\1)[^\\\r\n]|\r?\n(?![ \t]*(?:\r?\n|#|[a-z_]\w*[ \t]*=)))*\1/iy;
 
-function redactCredentials(text, types) {
+// Digest credentials are a list of parameters. A quoted value can contain
+// commas, and older notes may have masked only the initial "username=".
+function redactDigestHeaders(text) {
+  const header = /\b(Authorization[ \t]*:[ \t]*Digest)(?=[ \t\r\n]|$)([^\r\n]*)/gi;
+  const parameter = /\r?\n[ \t]*(?:>[ \t]*)*(,[ \t]*)?[a-z][\w*-]*[ \t]*=[^\r\n]*/iy;
+  const placeholder = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>|\$\{[a-z_]\w*\})$/i;
   let count = 0;
+  let cursor = 0;
+  let result = '';
+  for (let match; (match = header.exec(text));) {
+    let value = match[2].trim();
+    // Follow only parameter lines separated by a comma (or the scheme
+    // alone on the first line), including Markdown-quoted log output.
+    for (;;) {
+      parameter.lastIndex = header.lastIndex;
+      const next = parameter.exec(text);
+      if (!next || (value && !value.endsWith(',') && !next[1])) break;
+      value = next[0].trimEnd();
+      header.lastIndex = parameter.lastIndex;
+    }
+    if (!value || placeholder.test(value)) continue;
+    result += text.slice(cursor, match.index) + match[1] + ' [REDACTED:AUTH_CREDENTIAL]';
+    cursor = header.lastIndex;
+    count++;
+  }
+  return { text: result + text.slice(cursor), count, types: count ? ['AUTH_HEADER_CREDENTIAL'] : [] };
+}
+
+function redactCredentials(text, types) {
+  const digest = redactDigestHeaders(text);
+  for (const type of digest.types) types.add(type);
+  text = digest.text;
+  let count = digest.count;
   let cursor = 0;
   let result = '';
   CREDENTIAL_PREFIX.lastIndex = 0;
@@ -389,7 +420,28 @@ export function findGitRoot(cwd) {
 }
 
 function isGitDeletion(xy) {
-  return xy[1] === 'D' || xy === 'D ';
+  return (xy[1] === 'D' && xy[0] !== 'U') || xy === 'D ';
+}
+
+// Porcelain v2 reports the index modes and object IDs in the same scan as
+// the status. Only the fixed prefix is space-delimited, never the path.
+function gitStatusEntry(record, original) {
+  if (record.startsWith('? ')) return { xy: '??', rel: record.slice(2) };
+  const fields = record.split(' ');
+  const [kind, status] = fields;
+  if (!/^[12u]$/.test(kind) || !/^[.MADRCUT]{2}$/.test(status)) return null;
+  if (kind === '2' && !original) return null;
+  const xy = status.replaceAll('.', ' ');
+  const unmerged = kind === 'u';
+  const rel = fields.slice(unmerged ? 10 : kind === '2' ? 9 : 8).join(' ');
+  if (xy[0] === ' ') return { xy, rel };
+  // Unmerged entries have three stages (base, ours, theirs).
+  const modes = unmerged ? fields.slice(3, 6) : [fields[4]];
+  const ids = unmerged ? fields.slice(7, 10) : [fields[7]];
+  if (!modes.every(m => /^\d{6}$/.test(m)) || !ids.every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) return null;
+  const index = [...modes, ...ids];
+  if (original) index.push(original);
+  return { xy, rel, index: index.join(' ') };
 }
 
 /**
@@ -444,23 +496,31 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
         .filter(Boolean)
     : [];
 
-  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall', '--', ...GIT_EXCLUSIONS]);
+  const statusRes = runGit(repoRoot, ['status', '--porcelain=v2', '-z', '-uall', '--', ...GIT_EXCLUSIONS]);
   const staged = [];
   const modified = [];
   const untracked = [];
   const gitStatus = Object.create(null);
+  const gitIndex = Object.create(null);
 
   if (!statusRes.ok) {
     markIncomplete(coverage, 'Git status unavailable.', true);
   } else {
     // Porcelain -z emits raw paths. A rename/copy is destination NUL source NUL.
     const records = statusRes.stdout.split('\0');
+    if (records.at(-1)) markIncomplete(coverage, 'Truncated Git status.', true);
     for (let i = 0; i < records.length - 1; i++) {
-      const xy = records[i].slice(0, 2);
-      const rel = records[i].slice(3);
-      if (/[RC]/.test(xy)) i++;
+      const record = records[i];
+      const original = record.startsWith('2 ') ? records[++i] : undefined;
+      const entry = gitStatusEntry(record, original);
+      if (!entry?.rel) {
+        markIncomplete(coverage, 'Unrecognized Git status record.', true);
+        continue;
+      }
+      const { xy, rel, index } = entry;
       if (rel === HANDOFF_DIR) continue;
       gitStatus[rel] = xy;
+      if (index) gitIndex[rel] = index;
       if (xy === '??') {
         untracked.push(rel);
       } else {
@@ -502,6 +562,7 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
     untracked,
     knownFiles,
     gitStatus,
+    gitIndex,
     coverage,
     recentFiles: [],
     diffStat,
@@ -687,7 +748,9 @@ export function buildHandoffDocument({
   now = new Date(),
 }) {
   const iso = now.toISOString();
-  const facts = formatFactSnapshotBlock(snap, errorLog);
+  // A tail can lose the opening line of a key, quoted value or folded header.
+  const log = redactSecrets(errorLog);
+  const facts = formatFactSnapshotBlock(snap, log.text);
   const rawDoc = [
     '---',
     `slot: ${slot}`,
@@ -717,7 +780,8 @@ export function buildHandoffDocument({
     '',
   ].join('\n');
 
-  return redactSecrets(rawDoc);
+  const doc = redactSecrets(rawDoc);
+  return { text: doc.text, ...redactionSummary(doc, log) };
 }
 
 function readMetadata(file) {
@@ -731,9 +795,9 @@ function readMetadata(file) {
 
 function snapshotMetadata(snap) {
   const { vcs, root, branch, headSha, staged, modified, untracked,
-    knownFiles, gitStatus, coverage, fileHashes } = snap;
+    knownFiles, gitStatus, gitIndex, coverage, fileHashes } = snap;
   return { vcs, root, branch, headSha, staged, modified, untracked,
-    knownFiles, gitStatus, coverage, fileHashes };
+    knownFiles, gitStatus, gitIndex, coverage, fileHashes };
 }
 
 function redactionSummary(...results) {
@@ -814,6 +878,28 @@ export function createOrUpdateHandoff(options = {}) {
   };
 }
 
+// A user may edit just one of the two titles. Remember both fingerprints
+// while they disagree so a second refresh does not switch back to the old one.
+function documentTitle(content, meta, slot) {
+  const header = content.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/)?.[1];
+  const scalar = header?.match(/^title:[ \t]*("[^\r\n]*")[ \t]*$/m)?.[1];
+  let front;
+  if (scalar) {
+    try { front = JSON.parse(scalar).trim(); } catch { /* fall back to the heading */ }
+  }
+  const heading = content.match(/^#[ \t]+Handoff:[ \t]*([^\r\n]+)$/m)?.[1].trim();
+  if (!heading || !front || heading === front) {
+    return { title: redactSecrets(heading || front || meta?.title || slot).text };
+  }
+  const fingerprint = value => crypto.createHash('sha256').update(value).digest('hex');
+  const titleFields = { heading: fingerprint(heading), front: fingerprint(front) };
+  const previous = meta?.titleFields;
+  const sameHeading = previous ? previous.heading === titleFields.heading : heading === meta?.title;
+  const sameFront = previous ? previous.front === titleFields.front : front === meta?.title;
+  const useFront = sameHeading && (!sameFront || meta?.title === front);
+  return { title: redactSecrets(useFront ? front : heading).text, titleFields };
+}
+
 /**
  * Lists all active handoff slots in a workspace sorted by most recently updated.
  */
@@ -832,12 +918,11 @@ export function listHandoffSlots(cwd = process.cwd()) {
     const meta = readMetadata(metaPath);
     const stat = fs.statSync(mdPath);
     const content = fs.readFileSync(mdPath, 'utf8');
-    const titleMatch = content.match(/^#\s+Handoff:\s*(.+)$/m);
     const parsedMs = typeof meta?.updatedAt === 'string' ? Date.parse(meta.updatedAt) : NaN;
     const validMetaTime = Number.isFinite(parsedMs);
     items.push({
       slot,
-      title: redactSecrets(meta?.title || (titleMatch ? titleMatch[1].trim() : slot)).text,
+      title: documentTitle(content, meta, slot).title,
       updatedAt: validMetaTime ? meta.updatedAt : stat.mtime.toISOString(),
       updatedMs: validMetaTime ? parsedMs : stat.mtimeMs,
       branch: meta?.branch || null,
@@ -989,6 +1074,14 @@ export function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
         continue;
       }
       const after = git ? current.gitStatus[rel] : null;
+      if (before && before === after && Object.hasOwn(current.gitIndex, rel)) {
+        if (!Object.hasOwn(meta.gitIndex || {}, rel) || typeof meta.gitIndex[rel] !== 'string') {
+          gaps.add('Missing prior Git index fingerprint. Review staged files before running check --refresh-meta.');
+        } else if (meta.gitIndex[rel] !== current.gitIndex[rel]) {
+          changedFiles.push(rel);
+          continue;
+        }
+      }
       if (after && isGitDeletion(after)) {
         if (!before) {
           if (Object.hasOwn(prevHashes, rel)) deletedFiles.push(rel);
@@ -1066,7 +1159,7 @@ export function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options
     const snap = collectWorkspaceSnapshot(cwd);
     const refreshed = {
       slot: target.slot,
-      title: target.title,
+      ...documentTitle(content, meta, target.slot),
       agent: redactSecrets(options.agent || 'agent').text,
       updatedAt: new Date().toISOString(),
       ...snapshotMetadata(snap),

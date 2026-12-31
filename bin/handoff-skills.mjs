@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
+import { parseArgs, strFlag, boolFlag } from '../src/cli-args.mjs';
 import { runRecovery } from '../src/recovery.mjs';
 import {
   archiveDoneSlot,
@@ -17,51 +18,6 @@ import {
   installSkills,
   uninstallSkills,
 } from '../src/installer.mjs';
-
-function parseArgs(argv) {
-  const positional = [];
-  const flags = Object.create(null);
-  const flagNames = [];
-  for (let i = 0; i < argv.length; i++) {
-    const tok = argv[i];
-    if (tok === '--') {
-      positional.push(...argv.slice(i + 1));
-      break;
-    }
-    if (tok.startsWith('--')) {
-      const eq = tok.indexOf('=');
-      flagNames.push(tok.slice(2, eq === -1 ? undefined : eq));
-      if (eq !== -1) {
-        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
-      } else {
-        const key = tok.slice(2);
-        const next = argv[i + 1];
-        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite', 'no-backup'].includes(key);
-        // A quoted Markdown list starts with "- " and belongs to this option.
-        const hasValue = boolean ? next === 'false' || next === 'true' : next && !/^-(?!\s)/.test(next);
-        if (hasValue) {
-          flags[key] = next;
-          i++;
-        } else {
-          flags[key] = true;
-        }
-      }
-    } else if (tok.startsWith('-') && tok.length === 2) {
-      const key = tok.slice(1);
-      flagNames.push(key);
-      const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
-        flags[key] = next;
-        i++;
-      } else {
-        flags[key] = true;
-      }
-    } else {
-      positional.push(tok);
-    }
-  }
-  return { positional, flags, flagNames };
-}
 
 // A typo or missing value must never expand a selection to all locations.
 function setupTargets(command, { flags, positional, flagNames }) {
@@ -89,17 +45,6 @@ function setupTargets(command, { flags, positional, flagNames }) {
   const targets = strFlag(flags, 'targets', 'target', 't')?.split(',').map(t => t.trim().toLowerCase());
   if (targets && new Set(targets).size !== targets.length) throw new Error('Repeated target.');
   return targets;
-}
-
-function strFlag(flags, ...keys) {
-  for (const k of keys) {
-    if (typeof flags[k] === 'string') return flags[k];
-  }
-  return undefined;
-}
-
-function boolFlag(flags, ...keys) {
-  return keys.some((k) => flags[k] === true || flags[k] === 'true');
 }
 
 function formatAge(updatedMs) {
@@ -179,6 +124,7 @@ function main() {
   }
 
   const args = parseArgs(rest);
+  if (!args) return;
   const cwd = path.resolve(strFlag(args.flags, 'dir') || process.cwd());
   const jsonOut = boolFlag(args.flags, 'json');
 

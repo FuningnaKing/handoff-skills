@@ -14,11 +14,11 @@
 
 ## 为什么用 handoff-skills？
 
-市面上大多数 `/handoff` 只是纯 Markdown 提示词。`handoff-skills` 在技能内自带零依赖 Node.js 脚本（约 `66 KB`），把最容易翻车的环节做成确定性校验：
+每个技能都自带零依赖的 Node.js 脚本（约 `70 KiB`），用于校验交接单和恢复本机聊天记录。
 
 - **0 额度找回本机聊天（`recover`）** — AI 突然没额度来不及交接？不调模型、不上传日志，直接在本机筛选、预览并确认当前项目的 **Claude Code / Codex** 最近会话（也可运行 `snap rescue` 仅记下文件现状）。
 - **SHA-256 防漂移核验** — 新对话接手前自动校验分支、`HEAD`、未提交改动和文件指纹（`CLEAN` / `DRIFTED` / `PARTIAL`），Git 和非 Git 文件夹都支持。
-- **密钥脱敏与安全剪贴板** — 自动遮盖常见 API Key、`Bearer`/`Basic`/`Token`/`ApiKey` 请求头、`npm_`/`hf_` 令牌、带 `@` 的数据库密码、`.env` 凭证与私钥块；检出未脱敏密钥时拒绝 `check --copy`，默认绝不改动剪贴板。
+- **密钥脱敏与安全剪贴板** — 自动遮盖常见 API Key、`Bearer`/`Basic`/`Token`/`ApiKey`/`Digest` 凭证、`npm_`/`hf_` 令牌、带 `@` 的数据库密码、`.env` 凭证与私钥块。检出未脱敏密钥时拒绝 `check --copy`，默认不改动剪贴板。
 - **多任务槽位与自动备份** — 多个并行窗口各存独立的 `.handoff/<任务名>.md` 互不覆盖，旧版自动归档到 `.handoff/history/`，并写入 `.git/info/exclude` 避免污染仓库。
 - **6 端安装与安全回滚** — Windows 双击图形安装/卸载向导（`install.cmd` / `uninstall.cmd`，带覆盖前备份和锁文件回滚），同时支持 Claude Code、Codex、Antigravity、Cursor、GitHub Copilot 与 OpenCode 共享目录（`.agents`）。
 

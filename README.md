@@ -14,11 +14,11 @@ Start a new chat or switch coding agents without explaining your task all over a
 
 ## Why handoff-skills?
 
-Most `/handoff` skills are plain Markdown prompts. `handoff-skills` bundles a zero-dependency Node.js runtime (`~66 KB`) inside each skill for deterministic safety and recovery:
+Each skill includes a zero-dependency Node.js script (about `70 KiB`) that checks handoffs and recovers local chats.
 
 - **Zero-quota local chat recovery (`recover`)** — Hit a chat limit before saving? Locally browse, preview and confirm recent **Claude Code** or **Codex** sessions for the current project without calling a model (or run `snap rescue` for a file-only snapshot).
 - **SHA-256 drift verification** — `/pickup` verifies branch, `HEAD`, dirty status and file fingerprints (`CLEAN` / `DRIFTED` / `PARTIAL`) across both Git and non-Git workspaces before the next agent edits code.
-- **Secret redaction & opt-in clipboard** — Masks API keys, `Bearer`/`Basic`/`Token`/`ApiKey` headers, `npm_`/`hf_` tokens, URI passwords (including `@`), `.env` secrets and PEM blocks; refuses unsafe `check --copy` and leaves your clipboard untouched by default.
+- **Secret redaction & opt-in clipboard** — Masks API keys, `Bearer`/`Basic`/`Token`/`ApiKey`/`Digest` credentials, `npm_`/`hf_` tokens, URI passwords (including `@`), `.env` secrets and PEM blocks. It blocks unsafe `check --copy` requests and leaves your clipboard untouched by default.
 - **Multi-slot isolation & local history** — Keep parallel tasks in separate `.handoff/<slot>.md` files with automatic backups in `.handoff/history/` and local `.git/info/exclude` entries.
 - **6-client setup with safe rollback** — Windows graphical install/uninstall wizard (`install.cmd` / `uninstall.cmd`) with automatic backups and file-lock rollback, plus CLI setup for Claude Code, Codex, Antigravity, Cursor, GitHub Copilot and OpenCode (`.agents`).
 

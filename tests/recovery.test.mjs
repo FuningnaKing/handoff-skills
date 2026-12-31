@@ -278,10 +278,11 @@ test('recovery keeps normal inline angle-bracket prose while still rejecting inj
     context(f.cwd),
     event('user_message', 'Update help text to show: usage: tool <command> --help'),
     event('agent_message', 'Adding an <image src="logo.png"> element and explaining the <system> flow.'),
+    event('user_message', 'Can I use <image href="logo.svg" /> here?'),
     event('user_message', 'Check the <instructions> and <attachment> schema fields without <thinking> noise.'),
     event('user_message', '<command-name>/clear</command-name>'),
     event('user_message', '<local-command-stdout>private command output</local-command-stdout>'),
-    event('assistant', '<thinking>\nprivate reasoning\n</thinking>\npublic reply'),
+    event('agent_message', '<thinking>\nprivate reasoning\n</thinking>\npublic reply'),
     response('user', [
       { type: 'input_text', text: '<image name="[Image #1]">' },
       { type: 'input_text', text: '<instructions>\nprivate system prompt\n</instructions>' },
@@ -293,7 +294,135 @@ test('recovery keeps normal inline angle-bracket prose while still rejecting inj
   const p = f.recover(['--preview', list.sessions[0].id]);
   assert.match(p.excerpt, /tool <command> --help/);
   assert.match(p.excerpt, /<image src="logo\.png">/);
+  assert.match(p.excerpt, /<image href="logo\.svg" \/>/);
   assert.match(p.excerpt, /<instructions> and <attachment>/);
+  assert.match(p.excerpt, /assistant \| public reply/);
   assert.match(p.excerpt, /Keep this visible question/);
   assert.doesNotMatch(p.excerpt, /private|\/clear|Image #1/);
+});
+
+test('recovery keeps prose around attachments and injected blocks, including across text parts', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', '看看这张图\n<image name="screenshot.png">[image]</image>'),
+    event('user_message', 'How do I parse <tool_result> in a log?'),
+    event('user_message', 'Before\n<system>private instructions</system>\nAfter'),
+    event('agent_message', '<system-reminder>private</system-reminder>\nVisible answer'),
+    response('user', ['Keep', '<tool_result>', 'private output', '</tool_result>', 'this question']
+      .map(text => ({ type: 'input_text', text }))),
+    response('assistant', ['Visible start', '<thinking>', 'private reasoning']
+      .map(text => ({ type: 'output_text', text }))),
+    event('user_message', 'Last question\n<environment_context>\nprivate path'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, [
+    'user | 看看这张图',
+    'user | How do I parse <tool_result> in a log?',
+    'user | Before\nAfter',
+    'assistant | Visible answer',
+    'user | Keep\nthis question',
+    'assistant | Visible start',
+    'user | Last question',
+  ].join('\n'));
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /private output|private reasoning|private path|screenshot\.png/);
+});
+
+test('recovery strips nested and adjacent context without leaking output or swallowing later questions', t => {
+  const f = fixture(t);
+  f.log(f.claude, [
+    msg(f.cwd, 'user', '# AGENTS.md instructions for this folder\n<INSTRUCTIONS>\nprivate\n</INSTRUCTIONS>\nMy question'),
+    msg(f.cwd, 'assistant', 'Start <tool_result>private<tool_result>nested</tool_result>private</tool_result> end'),
+    msg(f.cwd, 'user', '<image name="one.png" />\n<attachment>private</attachment><system>private</system>Next'),
+    msg(f.cwd, 'user', 'Keep this line\n# AGENTS.md instructions for this folder\nprivate'),
+    msg(f.cwd, 'assistant', 'Reply\n<system>private</system><tool_result>private output'),
+    msg(f.cwd, 'user', 'Question\n<tool_result\n  id="call">private output</tool_result>\nMore'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, [
+    'user | My question', 'assistant | Start  end', 'user | Next', 'user | Keep this line',
+    'assistant | Reply', 'user | Question\nMore',
+  ].join('\n'));
+});
+
+test('recovery drops inline attachment paths and truncated tool bodies in preview and saved notes', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', '看图 <image name="[Image #1]" path="private.png">'),
+    event('agent_message', 'Visible <tool_result>private output'),
+    event('agent_message', 'Done <thinking>\nprivate reasoning'),
+    event('agent_message', 'Next <tool_result> private output'),
+    event('agent_message', 'Summary <thinking> "private reasoning"'),
+    event('user_message', 'More\n<tool_result id="private"'),
+    event('user_message', 'What is the <tool_result> tag?'),
+    event('user_message', '怎样使用 <system> 标签？'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, [
+    'user | 看图', 'assistant | Visible', 'assistant | Done',
+    'assistant | Next', 'assistant | Summary', 'user | More',
+    'user | What is the <tool_result> tag?', 'user | 怎样使用 <system> 标签？',
+  ].join('\n'));
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /private\.png|private output|private reasoning/);
+});
+
+test('recovery preserves Chinese questions mentioning literal tag names with or without spaces', t => {
+  const f = fixture(t);
+  const questions = [
+    '怎样使用<system>标签？', '这里的<system>标签是什么意思？',
+    '如何解析<tool_result>标签？', '<tool_result> 标签怎么写？', '请判断 <tool_result> 是否正确',
+  ];
+  f.log(f.codex, [
+    meta(f.cwd), ...questions.map(q => event('user_message', q)),
+    event('user_message', '保留\n<tool_result>私有内容？'),
+    event('agent_message', '答复 <system>私有内容？'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, [...questions.map(q => 'user | ' + q), 'user | 保留', 'assistant | 答复'].join('\n'));
+});
+
+test('recovery hides unterminated attachment bodies but preserves questions after separate image markers', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    event('user_message', '看看图片\n<image name="demo.png">PRIVATE_IMAGE'),
+    event('user_message', '请检查附件\n<attachment path="demo.txt">\nPRIVATE_FILE'),
+    response('user', ['开头', '<attachment path="demo.txt">', 'PRIVATE_PART']
+      .map(text => ({ type: 'input_text', text }))),
+    response('user', ['<image name="[Image #1]">', '这是什么？']
+      .map(text => ({ type: 'input_text', text }))),
+    event('user_message', '<image name="demo.png" />\n最后一句'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, ['看看图片', '请检查附件', '开头', '这是什么？', '最后一句']
+    .map(text => 'user | ' + text).join('\n'));
+  const md = fs.readFileSync(f.recover(save(p)).mdPath, 'utf8');
+  assert.doesNotMatch(md, /PRIVATE_|demo\.png|demo\.txt|Image #1/);
+  assert.match(md, /这是什么？/);
+});
+
+test('recovery treats unfinished client context as private even with spaces or punctuation', t => {
+  const f = fixture(t);
+  f.log(f.claude, [
+    msg(f.cwd, 'user', 'Request <environment_context> private directory'),
+    msg(f.cwd, 'assistant', 'Reply <tool_result> private prompt?'),
+    msg(f.cwd, 'assistant', 'Done <thinking>...private reasoning'),
+    msg(f.cwd, 'user', 'Question <local-command-stdout id="private">'),
+    msg(f.cwd, 'assistant', 'Use `<tool_result>` in the example.'),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, [
+    'user | Request', 'assistant | Reply', 'assistant | Done', 'user | Question',
+    'assistant | Use `<tool_result>` in the example.',
+  ].join('\n'));
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /private/);
+});
+
+test('recovery redacts Digest parameters before preview and save', t => {
+  const f = fixture(t);
+  f.log(f.claude, [msg(f.cwd, 'user', 'Authorization: Digest username="demo", nonce="TEST_NONCE",\n  response="TEST_RESPONSE"\nFollow up')]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt, 'user | Authorization: Digest [REDACTED:AUTH_CREDENTIAL]\nFollow up');
+  assert.doesNotMatch(fs.readFileSync(f.recover(save(p)).mdPath, 'utf8'), /demo|TEST_NONCE|TEST_RESPONSE/);
 });

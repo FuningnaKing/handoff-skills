@@ -314,6 +314,7 @@ const LEGACY_PACKAGES = new Map([
   ['b6ab302d36444ce057343d5058b096e48b6fae28c5ea4a97474efd7c479963b0', '0.1.0–0.1.1'],
   ['604c67fdae44e690cc535abbe4e15796fd26ecd45d6aa51d2bbb51ff4b6a925f', '0.1.2–0.1.3'],
   ['eda30363a9eb121a38c6daea80fe118b2c3eb274ae6d1d17d50339c529894da9', '0.1.4'],
+  ['97575078fdd94d0577d734990dc9d4525c70b5e3bbe5cb5976f3be78b66f2cee', '0.1.5'],
 ]);
 
 function digest(data) {
