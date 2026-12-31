@@ -1361,7 +1361,7 @@ test('uninstall refuses directory links at every level, including the client roo
 });
 
 test('Windows installer checks prerequisites, honors selections and protects existing skills',
-  { skip: process.platform !== 'win32' }, (t) => {
+  { skip: process.platform !== 'win32' }, async (t) => {
     const root = workspace(t);
     const home = path.join(root, 'test home');
     const cwd = path.join(root, '交接 demo');
@@ -1401,8 +1401,9 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     assert.equal(incomplete.status, 1);
     assert.match(incomplete.stdout, /Extract the entire ZIP/);
     assert.match(run(env, 'uninstall.cmd').stdout, /Extract the entire ZIP/);
+    // Node 22 on Windows can garble the Chinese destination in recursive cpSync.
     for (const item of ['bin', 'src', 'skills', 'package.json']) {
-      fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
+      await fs.promises.cp(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
     for (const module of ['recovery.mjs', 'cli-args.mjs']) {
       const file = path.join(cwd, 'src', module);
