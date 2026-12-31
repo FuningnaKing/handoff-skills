@@ -99,6 +99,8 @@ Common Options:
   --title <text>                              Human-readable handoff title
   --agent <name>                              Source agent label (e.g. claude, codex, antigravity)
   --goal / --verified / --dead-ends / --next  Populate sections directly via CLI
+  --user-instructions <text>                   Prior user constraints and scope (context only)
+  --pitfalls <text>                            Observed problems and verified workarounds
   --error-file <file>                         Attach tail of a failing log (auto-redacted)
   --copy                                      Also copy output to OS clipboard (off by default)
   --plain                                     Render read/copy for chat without changing the file
@@ -242,7 +244,9 @@ function main() {
         title: strFlag(args.flags, 'title'),
         agent: strFlag(args.flags, 'agent') || 'cli',
         goal: strFlag(args.flags, 'goal') || '',
+        userInstructions: strFlag(args.flags, 'user-instructions') || '',
         verified: strFlag(args.flags, 'verified') || '',
+        pitfalls: strFlag(args.flags, 'pitfalls') || '',
         deadEnds: strFlag(args.flags, 'dead-ends') || '',
         nextSteps: strFlag(args.flags, 'next') || '',
         errorLog,

@@ -142,7 +142,7 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
     <h2>在项目里试一次交接</h2>
     <p>用一个虚构的按钮做演示。<code>demo</code> 是任务名，下面的消息都发在 <strong>AI 聊天框</strong>里。</p>
     <p class="hint">先复制这句话发给 AI，等它回复「收到」，再接着做 A 和 B。</p>
-    <div class="line bubble"><span>这是交接演示。按钮现在叫「提交」，下一步讨论要不要改成「保存」。请只回复「收到」，不要改代码。</span></div>
+    <div class="line bubble"><span>这是交接演示。按钮现在叫「提交」，下一步讨论要不要改成「保存」。这次只讨论文案，不改代码。之前长文案在 320px 宽的屏幕上会换行，换成「提交」后我确认能放在一行。请只回复「收到」。</span></div>
     <div class="grid">
       <article class="chat">
         <h3><span class="label">A</span>当前对话 · 保存</h3>
@@ -152,17 +152,17 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
           <div class="example">预期结果示例</div>
           已保存 <code>.handoff/demo.md</code>，检查通过。
         </div>
-        <p class="small">点开文件，确认写下了按钮的名字和下一步。没收到路径？先保留原对话，看看<a href="#help">常见问题</a>。</p>
+        <p class="small">点开文件，确认写下了按钮名称、下一步、只讨论文案的嘱咐和窄屏换行的记录。没收到路径？先保留原对话，看看<a href="#help">常见问题</a>。</p>
       </article>
       <article class="chat">
         <h3><span class="label">B</span>同一项目 · 新对话</h3>
         <p>留在同一个项目里，新开聊天，发这句。</p>
-        <div class="line bubble"><span>请读 demo 的交接单，告诉我上次做到哪了、项目文件有没有变化。先别改代码。</span></div>
+        <div class="line bubble"><span>请读 demo 的交接单，告诉我上次做到哪了、我嘱咐过什么、踩过什么坑，项目文件有没有变化。</span></div>
         <div class="answer">
           <div class="example">预期结果示例</div>
-          按钮现在叫「提交」，下一步讨论是否改成「保存」。检查过的文件没有变化。
+          按钮现在叫「提交」，还在考虑「保存」。这次只讨论文案，不改代码。之前长文案会换行，你确认「提交」在 320px 宽时能放在一行。交接单里没有「保存」的测试结果。检查过的文件没有变化。
         </div>
-        <p class="small">新对话记得按钮名字和还没做的决定，就接上了。如果文件有变化，让 AI 先解释改动。</p>
+        <p class="small">新对话能说出任务、你的要求和之前遇到的问题，就接上了。如果文件有变化，让 AI 先解释改动。</p>
       </article>
     </div>
     <p class="hint">有多个任务时，告诉 AI 要接哪一个。每个任务用不同的名字，方便以后找。</p>

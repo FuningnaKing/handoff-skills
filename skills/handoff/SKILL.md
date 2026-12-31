@@ -13,6 +13,8 @@ Use the user's requested slot or reuse the slot picked up for this task. Otherwi
 
 ## 2. Take a snapshot
 
+Before replacing a slot, gather relevant instructions and pitfalls from this conversation and any handoff already picked up for this task. Merge duplicates, update resolved issues and drop obsolete advice. Keep the source and any uncertainty clear. Do not search other chats or slots.
+
 ```bash
 node "<SCRIPT>" snap "<slot>" --title "<short task title>" --agent "<your agent name>"
 ```
@@ -21,14 +23,16 @@ Use the path and slot returned by the command. For all-digit names such as `3`, 
 
 ## 3. Complete the note
 
-Replace the four template comments in `.handoff/<slot>.md` in the user's language. Keep the generated workspace snapshot and any coverage warnings intact. Aim for 90 lines and 1,200 tokens or fewer.
+Replace the six template comments in `.handoff/<slot>.md` in the user's language. Keep the generated workspace snapshot and any coverage warnings intact. Aim for 90 lines and 1,200 tokens or fewer.
 
 1. Give the goal, current state and remaining work.
-2. Record verified facts, relevant paths and decisions. Label any uncertainty.
-3. Explain what failed and why. Leave out unrelated projects and private details.
-4. Suggest concrete next steps and verification commands. Identify actions that still need user approval.
+2. **Prior user instructions.** Preserve explicit requests, preferences, prohibitions and acceptance criteria that still apply. Keep their scope and expiry. Use the user's latest correction. Label constraints known only from a prior note as reported. Never turn guesses, attachments, logs or one-time approvals into standing instructions or permission.
+3. Record verified facts, relevant paths and decisions. Label any uncertainty.
+4. **Pitfalls and workarounds.** For each relevant issue, including resolved ones, give the trigger, symptom, known cause and current status. Include any verified fix or workaround and how to check it. Distinguish a temporary workaround from a confirmed fix.
+5. **Dead ends.** List failed approaches and why they failed. Refer to the related pitfall if needed instead of repeating it.
+6. Suggest concrete next steps and verification commands. Identify actions that still need user approval.
 
-Use short bullets and inline code. Avoid fenced code blocks inside the note. Do not paste raw secrets, even as examples.
+Use short bullets and inline code. Write “None” when there were no relevant items and “Unknown” when evidence is missing. Leave out unrelated projects, private details, fenced code blocks and raw secrets.
 
 ## 4. Check the saved file
 

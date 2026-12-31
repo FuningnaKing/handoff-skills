@@ -50,6 +50,7 @@ await (async function _main() {
 Usage:
   node handoff.mjs snap [slot] [--title <text>] [--agent <name>] [--error-file <file>] [--copy]
     Use --slot <name> or -s <name> in place of [slot], e.g. snap --slot 0 --copy
+    Fill sections with --goal, --user-instructions, --verified, --pitfalls, --dead-ends and --next (each takes text)
   node handoff.mjs recover [--json] [--preview <id> | --save <id> --confirm <code>]
   node handoff.mjs list
   node handoff.mjs verify [slot]
@@ -88,7 +89,9 @@ Usage:
       title: strFlag(flags, 'title'),
       agent: strFlag(flags, 'agent') || 'agent',
       goal: strFlag(flags, 'goal') || '',
+      userInstructions: strFlag(flags, 'user-instructions') || '',
       verified: strFlag(flags, 'verified') || '',
+      pitfalls: strFlag(flags, 'pitfalls') || '',
       deadEnds: strFlag(flags, 'dead-ends') || '',
       nextSteps: strFlag(flags, 'next') || '',
       errorLog,

@@ -519,9 +519,11 @@ test('handoff saves a checked Markdown file without printing the body or writing
   assert.doesNotMatch(saved, /修复登录|## 1\.|<!--/);
   assert.match(check().warnings.join('\n'), /unfilled template/i);
 
-  const sections = ['- 检查登录状态', '- DB_PASSWORD=DummyValue9988', '- 未尝试其他方案', '1. 补登录测试'];
+  const sections = ['- 检查登录状态', '- 本轮只改测试', '- DB_PASSWORD=DummyValue9988',
+    '- 旧会话会跳过登录，改用独立会话已验证', '- 未尝试其他方案', '1. 补登录测试'];
   const template = fs.readFileSync(notePath, 'utf8');
   fs.writeFileSync(notePath, template.replace(/<!--.*?-->/g, () => sections.shift()));
+  assert.deepEqual(sections, []);
   const result = check();
   assert.equal(result.ok, true);
   assert.deepEqual(result.warnings, []);
@@ -531,10 +533,65 @@ test('handoff saves a checked Markdown file without printing the body or writing
   const note = fs.readFileSync(result.mdPath, 'utf8');
   assert.equal(result.tokensEstimate, estimateTokens(note));
   assert.match(note, /检查登录状态/);
+  assert.match(note, /^## .*Prior User Instructions.*\n- 本轮只改测试$/m);
+  assert.match(note, /^## .*Pitfalls & Workarounds\n- 旧会话会跳过登录，改用独立会话已验证$/m);
   assert.match(note, /\[REDACTED:SECRET\]/);
   assert.doesNotMatch(note, /DummyValue9988|<!--/);
   assert.equal(verifyHandoffDrift(cwd, 'auth-fix').status, 'CLEAN');
   assert.equal(fs.existsSync(log), false);
+});
+
+test('new sections warn until filled, stay out of metadata and do not copy stale instructions into a fresh snapshot', (t) => {
+  const cwd = workspace(t);
+  const options = { cwd, slot: 'demo', goal: 'Review labels', verified: 'Current label is Submit',
+    deadEnds: 'No rejected approaches', nextSteps: 'Preview the change' };
+  const fields = { userInstructions: 'Only discuss wording\nDB_PASSWORD=DemoPassword9988',
+    pitfalls: 'Long labels wrap at 320px\nAPI_KEY=DummySecret3344' };
+  const full = createOrUpdateHandoff({ ...options, ...fields });
+  assert.deepEqual(checkHandoffFile(cwd, 'demo').warnings, []);
+  assert.doesNotMatch(fs.readFileSync(full.metaPath, 'utf8'), /Only discuss wording|Long labels|DemoPassword9988|DummySecret3344/);
+  assert.equal(full.secretsRedacted, 2);
+  assert.doesNotMatch(full.markdown, /DemoPassword9988|DummySecret3344/);
+  for (const key of Object.keys(fields)) {
+    const note = createOrUpdateHandoff({ ...options, ...fields, [key]: '  ' });
+    assert.match(checkHandoffFile(cwd, 'demo').warnings.join('\n'), /unfilled template/i);
+    const plain = readHandoffContent(note.mdPath, true).text;
+    assert.doesNotMatch(plain, /<!--|-->/);
+    assert.ok(!plain.includes(fields[key].split('\n')[0]));
+  }
+  createOrUpdateHandoff({ cwd, slot: 'legacy', rawMarkdown:
+    '## 1. Goal & Current State\nReview\n## 3. Dead Ends (DO NOT RETRY)\nNone\n## 4. Exact Next Steps\nCheck\n' });
+  assert.deepEqual(checkHandoffFile(cwd, 'legacy').warnings, []);
+});
+
+test('check distinguishes pitfalls from dead ends and catches deleted or empty sections in seven-section notes', (t) => {
+  const cwd = workspace(t);
+  const { mdPath, markdown } = createOrUpdateHandoff({ cwd, slot: 'demo', goal: 'Review',
+    userInstructions: 'Discuss only', verified: 'Submit', pitfalls: 'Wraps', deadEnds: 'None', nextSteps: 'Try Save',
+    errorLog: '## 2. Prior User Instructions\nold\n## 4. Pitfalls\nold' });
+  const check = text => {
+    fs.writeFileSync(mdPath, text);
+    return checkHandoffFile(cwd, 'demo').warnings;
+  };
+  for (const [section, label] of [[2, 'Prior User Instructions'], [4, 'Pitfalls']]) {
+    const block = markdown.split('\n\n').find(part => part.startsWith('## ' + section + '.'));
+    assert.ok(block);
+    for (const replacement of ['', block.split('\n')[0] + '\n  ']) {
+      const warnings = check(markdown.replace(block, replacement));
+      assert.equal(warnings.length, 1);
+      assert.ok(warnings[0].includes(label));
+    }
+  }
+  const stripped = markdown.replace(/^## 2\..*\n.*\n/m, '').replace(/^## 4\..*\n.*\n/m, '');
+  assert.ok(stripped.includes('> ## 2. Prior User Instructions\n> old\n> ## 4. Pitfalls\n> old'));
+  const missing = ['Missing recommended section: "Prior User Instructions"', 'Missing recommended section: "Pitfalls"'];
+  assert.deepEqual(check(stripped), missing);
+  // Pasting raw output into the snapshot can remove the generated quote markers.
+  assert.deepEqual(check(stripped.replace(/^> /gm, '')), missing);
+  const zh = '## 1. 目标\n审查\n## 2. 用户嘱咐\n只讨论\n## 4. 踩过的坑与解决办法\n换行\n## 6. 下一步\n预览\n';
+  assert.deepEqual(check(zh), ['Missing recommended section: "Dead Ends"']);
+  assert.deepEqual(check(zh.replace('## 6.', '## 5. 失败方案\n无\n## 6.').replaceAll('\n', '\r\n')), []);
+  assert.deepEqual(check('## 1. 目标\n审查\n## 3. 踩过的坑\n无\n## 4. 下一步\n预览\n'), []);
 });
 
 test('snap retains Markdown bullet arguments as section text instead of treating them as slot names', (t) => {
@@ -547,15 +604,24 @@ test('snap retains Markdown bullet arguments as section text instead of treating
     });
     const saved = JSON.parse(run('snap', '--goal', '- **Goal**: `D:\\A\\app`\n- Second item',
       '--verified', '- Verified fact', '--dead-ends', '- Rejected idea', '--next', '- Run tests',
+      '--user-instructions', '- 只改文案\n- 暂不发布', '--pitfalls', '- 窄屏会换行，已验证短文案',
       '--slot', 'demo', '--json'));
     assert.equal(saved.slot, 'demo', entry);
     assert.equal(saved.copied, false);
     assert.ok(saved.markdown.includes('- **Goal**: `D:\\A\\app`\n- Second item'), entry);
     const plain = run('read', 'demo', '--plain');
-    for (const item of ['Goal: D:\\A\\app', 'Second item', 'Verified fact', 'Rejected idea', 'Run tests']) {
+    assert.deepEqual(JSON.parse(run('check', 'demo', '--json')).warnings, [], entry);
+    for (const item of ['Goal: D:\\A\\app', 'Second item', 'Verified fact', 'Rejected idea', 'Run tests',
+      '只改文案', '暂不发布', '窄屏会换行，已验证短文案']) {
       assert.ok(plain.includes('• ' + item), entry + ' ' + item);
     }
-    const fallback = JSON.parse(run('snap', '--goal', '- 保留列表', '--copy', 'false', '--json'));
+    for (const flag of ['--user-instructions', '--pitfalls']) {
+      assert.throws(() => run('snap', 'demo', flag, '--json'), e =>
+        e.status === 1 && JSON.parse(e.stdout).error === 'Missing value for ' + flag, entry);
+    }
+    assert.equal(run('read', 'demo', '--plain'), plain, entry);
+    const fallback = JSON.parse(run('snap', '--goal', '- 保留列表', '--pitfalls', 'false', '--copy', 'false', '--json'));
+    assert.match(fallback.markdown, /^## 4\. Pitfalls & Workarounds\nfalse$/m);
     assert.equal(fallback.slot, 'default', entry);
     assert.equal(fallback.copied, false, entry);
     assert.match(fallback.markdown, /^- 保留列表$/m);

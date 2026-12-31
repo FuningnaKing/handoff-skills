@@ -4,7 +4,8 @@ const BOOLEAN_VALUES = new Set(['true', 'false', '0', '1']);
 // These commands can change a note or the clipboard. Never ignore a typo
 // (especially an unsupported preview flag) and proceed with the operation.
 const WRITE_OPTIONS = new Map([
-  ['snap', ['slot', 's', 'title', 'agent', 'goal', 'verified', 'dead-ends', 'next', 'error-file', 'copy', 'no-copy']],
+  ['snap', ['slot', 's', 'title', 'agent', 'goal', 'user-instructions', 'verified', 'pitfalls', 'dead-ends',
+    'next', 'error-file', 'copy', 'no-copy']],
   ['check', ['fix', 'refresh-meta', 'max-tokens', 'agent', 'copy', 'no-copy']],
   ['copy', ['plain']],
   ['done', []],

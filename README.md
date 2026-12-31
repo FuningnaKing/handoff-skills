@@ -7,15 +7,17 @@
 
 Start a new chat or switch coding agents without explaining your task all over again. Once installed, send two messages in **your coding app’s chat**.
 
-1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress and next steps to a file and gives you a link or path.
-2. **New chat, same project** → “Please continue from the handoff.” The next agent reads the file and checks for project changes. If you have several tasks, name the one you want.
+1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress, instructions, pitfalls and next steps to a file and gives you a link or path.
+2. **New chat, same project** → “Please continue from the handoff.” The next agent checks for project changes and reviews which instructions and fixes still apply. If you have several tasks, name the one you want.
 
 **[Download Release](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · [Why handoff-skills?](#why-handoff-skills) · [Try it](#try-your-first-handoff) · [Out of quota?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
 
 ## Why handoff-skills?
 
-Each skill includes a zero-dependency Node.js script (about `70 KiB`) that checks handoffs and recovers local chats.
+Each skill includes a zero-dependency Node.js script (about `80 KiB`) that checks handoffs and recovers local chats.
 
+- **Keep your instructions in scope** — The note records relevant preferences, constraints and acceptance criteria, including when they apply. Your latest request takes precedence. A one-time approval to publish expires with that action.
+- **Remember what went wrong** — The note records triggers, symptoms, fixes and how to verify them, even for resolved issues that could recur. It flags temporary workarounds and lists failed approaches separately with reasons.
 - **Zero-quota local chat recovery (`recover`)** — Hit a chat limit before saving? Locally browse, preview and confirm recent **Claude Code** or **Codex** sessions for the current project without calling a model (or run `snap rescue` for a file-only snapshot).
 - **SHA-256 drift verification** — `/pickup` verifies branch, `HEAD`, dirty status and file fingerprints (`CLEAN` / `DRIFTED` / `PARTIAL`) across both Git and non-Git workspaces before the next agent edits code.
 - **Secret redaction & opt-in clipboard** — Masks API keys, `Bearer`/`Basic`/`Token`/`ApiKey`/`Digest` credentials, `npm_`/`hf_` tokens, URI passwords (including `@`), `.env` secrets and PEM blocks. It blocks unsafe `check --copy` requests and leaves your clipboard untouched by default.
@@ -64,7 +66,7 @@ Try this with an imaginary button. The task is called `demo`. Send the first two
 **1. Give the agent something to remember.** Wait for “Got it.”
 
 ```text
-This is a handoff demo. The button currently says “Submit”. Next we’ll discuss changing it to “Save”. Just reply “Got it” and leave the code unchanged.
+This is a handoff demo. The button says “Submit”. Next we’ll discuss changing it to “Save”. For this task, discuss wording only and leave the code unchanged. A longer label wrapped at 320px. I confirmed “Submit” fits on one line at that width. Just reply “Got it”.
 ```
 
 **2. Save the task in that chat.**
@@ -73,15 +75,15 @@ This is a handoff demo. The button currently says “Submit”. Next we’ll dis
 Save a handoff for this task under the name demo. Give me the file path.
 ```
 
-Wait for a link or path to **`.handoff/demo.md`** in your project. Open it and look for the current button label and the pending decision. If you don’t get a path, keep this chat open and see [troubleshooting](#troubleshooting).
+Wait for a link or path to **`.handoff/demo.md`** in your project. Check that it includes the current label, the pending decision, the wording-only constraint and the wrapping issue. If you don’t get a path, keep this chat open and see [troubleshooting](#troubleshooting).
 
 **3. Open a new chat in the same project.**
 
 ```text
-Pick up the demo handoff. Tell me where we left off and whether any project files changed. Leave the code alone for now.
+Pick up the demo handoff. Tell me where we left off, what I asked you to keep in mind, what went wrong and whether any project files changed.
 ```
 
-It worked if the new agent knows the button says “Submit”, remembers that “Save” is still under discussion and reports the file check. If you see `DRIFTED`, ask what changed before continuing.
+Expect a reply like “The button says ‘Submit’. We’re considering ‘Save’ and only discussing wording, with no code changes. A longer label wrapped at 320px. You confirmed ‘Submit’ fits on one line at that width. The note has no test result for ‘Save’.” The agent should also report the file check. If you see `DRIFTED`, ask what changed before continuing.
 
 If your agent didn’t use the skills, try `/handoff demo` and `/pickup demo`. In Codex you can select them with `$handoff demo` and `$pickup demo`.
 
@@ -189,6 +191,14 @@ Check the paths, then run the command again without `--dry-run` and restart the 
 - To enable the short commands below, run `npm link` (`npm.cmd link` on Windows) once in the extracted folder. Or replace `handoff-skills` with `node "/full/path/to/bin/handoff-skills.mjs"`. Run the commands that record, check or read a note **in your own project folder**.
 
 ## Optional command reference
+
+With `/handoff`, the agent summarizes instructions and pitfalls from the current chat and any note already picked up for this task. The `snap` command does not read chat history. You can supply both sections directly.
+
+```bash
+handoff-skills snap button-copy --user-instructions "Discuss wording only. Leave code unchanged." --pitfalls "Long labels wrapped at 320px. The user confirmed Submit fits on one line."
+```
+
+Fill in the remaining sections in the generated Markdown. Older notes still work. The `recover` command keeps chat excerpts as quoted history and marks both sections unknown.
 
 ```bash
 handoff-skills doctor                        # Check which locations contain both skills

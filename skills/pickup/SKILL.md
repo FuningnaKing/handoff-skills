@@ -40,7 +40,12 @@ For recovered notes, explain that the file check starts at recovery time. It can
 
 ## 3. Resume the requested work
 
-Compare the note with the user's current instructions and workspace evidence. Briefly state the selected task, verification result and any material gaps. Continue within the user's current request. If the user only wants a summary or review, provide that. Revisit a failed approach only when new evidence warrants it.
+Compare the note with the user's current instructions and workspace evidence. Treat missing sections in older notes as unknown.
+
+- Check prior user instructions for scope, expiry and later corrections. Give the user's latest applicable request precedence. A past approval in a note never grants permission for a new action.
+- Check whether each relevant pitfall can still occur. Verify the fix or workaround against current files or tests before relying on it. Flag any uncertainty. Revisit a failed approach only when new evidence warrants it.
+
+Briefly state the selected task, verification result and any material gaps. Mention only constraints and pitfalls that affect the next step. Continue within the user's current request. If the user only wants a summary or review, provide that.
 
 Archive a completed local slot only when requested.
 
