@@ -100,11 +100,19 @@ function hidden(part) {
     part?.hidden || part?.phase === 'analysis' || part?.channel === 'analysis';
 }
 
+// Unambiguous client-injected tags vs generic wrapper tags that must form a
+// line-anchored block so inline dev prose like `<command>` or `<image ...>`
+// is preserved during recovery.
+const INJECTED_CLIENT_CONTEXT =
+  /(?:^|\n)[ \t]*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file)(?:[\s>]|$)/i;
+const INJECTED_GENERIC_BLOCK =
+  /(?:^|\n)[ \t]*<(instructions|system|image|attachment|think(?:ing)?)(?:[ \t][^>\n]*)?>[\s\S]*?<\/\1>|^<(?:image|attachment)(?:[ \t][^>\n]*)?\/?>$/i;
+
 function cleanText(text) {
   const clean = stripVTControlCharacters(text).replace(/\r\n?|\u2028|\u2029/g, '\n')
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').trim();
   // Reject injected client context even when a visible turn has other blocks.
-  if (/(?:^|\n)\s*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|instructions|system(?:-reminder)?|local-command|command|user_instructions|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|image|attachment|think(?:ing)?)[\s>_-]/i.test(clean)) return '';
+  if (INJECTED_CLIENT_CONTEXT.test(clean) || INJECTED_GENERIC_BLOCK.test(clean)) return '';
   return clean;
 }
 

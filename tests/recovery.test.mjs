@@ -270,3 +270,30 @@ test('only the latest eight visible messages survive, with bounded UTF-8 excerpt
   assert.ok(p.excerpt.endsWith('😸'.repeat(480) + '…'));
   assert.equal(p.skipped, 1);
 });
+
+test('recovery keeps normal inline angle-bracket prose while still rejecting injected client blocks', t => {
+  const f = fixture(t);
+  f.log(f.codex, [
+    meta(f.cwd),
+    context(f.cwd),
+    event('user_message', 'Update help text to show: usage: tool <command> --help'),
+    event('agent_message', 'Adding an <image src="logo.png"> element and explaining the <system> flow.'),
+    event('user_message', 'Check the <instructions> and <attachment> schema fields without <thinking> noise.'),
+    event('user_message', '<command-name>/clear</command-name>'),
+    event('user_message', '<local-command-stdout>private command output</local-command-stdout>'),
+    event('assistant', '<thinking>\nprivate reasoning\n</thinking>\npublic reply'),
+    response('user', [
+      { type: 'input_text', text: '<image name="[Image #1]">' },
+      { type: 'input_text', text: '<instructions>\nprivate system prompt\n</instructions>' },
+      { type: 'input_text', text: 'Keep this visible question' },
+    ]),
+  ]);
+  const list = f.recover();
+  assert.equal(list.sessions.length, 1);
+  const p = f.recover(['--preview', list.sessions[0].id]);
+  assert.match(p.excerpt, /tool <command> --help/);
+  assert.match(p.excerpt, /<image src="logo\.png">/);
+  assert.match(p.excerpt, /<instructions> and <attachment>/);
+  assert.match(p.excerpt, /Keep this visible question/);
+  assert.doesNotMatch(p.excerpt, /private|\/clear|Image #1/);
+});

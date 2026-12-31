@@ -66,18 +66,33 @@ const SECRET_RULES = [
     replace: '[REDACTED:STRIPE_KEY]',
   },
   {
+    name: 'NPM_TOKEN',
+    re: /\bnpm_[A-Za-z0-9]{30,}\b/g,
+    replace: '[REDACTED:NPM_TOKEN]',
+  },
+  {
+    name: 'HF_TOKEN',
+    re: /\bhf_[A-Za-z0-9]{25,}\b/g,
+    replace: '[REDACTED:HF_TOKEN]',
+  },
+  {
     name: 'JWT_TOKEN',
     re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replace: '[REDACTED:JWT]',
   },
   {
     name: 'BEARER_TOKEN',
-    re: /\b(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})\b/gi,
+    re: /\b(Bearer[ \t]+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])/gi,
     replace: '$1[REDACTED:BEARER_TOKEN]',
   },
   {
+    name: 'AUTH_HEADER_CREDENTIAL',
+    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey|Digest)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
+    replace: '$1[REDACTED:AUTH_CREDENTIAL]',
+  },
+  {
     name: 'URI_CREDENTIAL',
-    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi,
+    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)((?:[^\s/?#"'`<>,;)\]]+|[^@\s/]+))(@)/gi,
     replace: '$1[REDACTED:URI_PASSWORD]$3',
   },
 ];
@@ -229,6 +244,21 @@ function plainHandoff(markdown) {
     output.push(text);
   }
   return output.join('\n');
+}
+
+export function readErrorLogFile(errorFile) {
+  if (!errorFile) return '';
+  let stat;
+  try {
+    stat = fs.statSync(errorFile);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error(`Error file not found: ${errorFile}`);
+    throw new Error(`Cannot access error file: ${errorFile} (${err.code || err.message})`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Error file is not a regular file: ${errorFile}`);
+  }
+  return fs.readFileSync(errorFile, 'utf8');
 }
 
 export function readHandoffContent(mdPath, plain = false) {
@@ -803,11 +833,13 @@ export function listHandoffSlots(cwd = process.cwd()) {
     const stat = fs.statSync(mdPath);
     const content = fs.readFileSync(mdPath, 'utf8');
     const titleMatch = content.match(/^#\s+Handoff:\s*(.+)$/m);
+    const parsedMs = typeof meta?.updatedAt === 'string' ? Date.parse(meta.updatedAt) : NaN;
+    const validMetaTime = Number.isFinite(parsedMs);
     items.push({
       slot,
       title: redactSecrets(meta?.title || (titleMatch ? titleMatch[1].trim() : slot)).text,
-      updatedAt: meta?.updatedAt || stat.mtime.toISOString(),
-      updatedMs: meta?.updatedAt ? Date.parse(meta.updatedAt) : stat.mtimeMs,
+      updatedAt: validMetaTime ? meta.updatedAt : stat.mtime.toISOString(),
+      updatedMs: validMetaTime ? parsedMs : stat.mtimeMs,
       branch: meta?.branch || null,
       headSha: meta?.headSha || null,
       tokensEstimate: estimateTokens(content),
@@ -1012,7 +1044,7 @@ export function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
  * and refreshes drift metadata to match the current workspace.
  */
 export function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) {
-  const maxTokens = options.maxTokens ?? 1400;
+  const maxTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : 1400;
   const resolved = resolveSlotForPickup(cwd, slotSelector);
   if (resolved.status !== 'matched') {
     return { ok: false, resolution: resolved };
@@ -1063,9 +1095,9 @@ export function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options
   }
 
   const requiredPatterns = [
-    { label: 'Goal', re: /^##\s+.*goal/im },
-    { label: 'Dead Ends', re: /^##\s+.*(?:dead\s*ends?|rejected|do\s*not\s*retry)/im },
-    { label: 'Next Steps', re: /^##\s+.*next\s*step/im },
+    { label: 'Goal', re: /^##\s+.*(?:goal|目标|现状|任务)/im },
+    { label: 'Dead Ends', re: /^##\s+.*(?:dead\s*ends?|rejected|do\s*not\s*retry|踩过的?坑|失败|死胡同|勿重试|不要重试)/im },
+    { label: 'Next Steps', re: /^##\s+.*(?:next\s*step|下一步|后续)/im },
   ];
   for (const req of requiredPatterns) {
     if (!req.re.test(content)) {

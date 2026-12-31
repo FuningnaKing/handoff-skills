@@ -10,7 +10,21 @@
 1. **现在的对话** → 说「**交接一下**」。AI 会把目标、进度和下一步写进一份交接单，发给你文件链接或路径。
 2. **同一个项目的新对话** → 说「**请按上次的交接单继续**」。新 AI 会读这份文件，先检查项目有没有变化。手头有多个任务时，告诉它要接哪一个。
 
-**[下载 ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [试一次交接](#试一次交接) · [来不及交接怎么办](#常见问题) · [卸载技能](#卸载技能) · [English](./README.md)
+**[下载安装包 (Release)](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · [为什么用它](#为什么用-handoff-skills) · [试一次交接](#试一次交接) · [没额度怎么救场](#常见问题) · [卸载技能](#卸载技能) · [English](./README.md)
+
+## 为什么用 handoff-skills？
+
+市面上大多数 `/handoff` 只是纯 Markdown 提示词。`handoff-skills` 在技能内自带零依赖 Node.js 脚本（约 `66 KB`），把最容易翻车的环节做成确定性校验：
+
+- **0 额度找回本机聊天（`recover`）** — AI 突然没额度来不及交接？不调模型、不上传日志，直接在本机筛选、预览并确认当前项目的 **Claude Code / Codex** 最近会话（也可运行 `snap rescue` 仅记下文件现状）。
+- **SHA-256 防漂移核验** — 新对话接手前自动校验分支、`HEAD`、未提交改动和文件指纹（`CLEAN` / `DRIFTED` / `PARTIAL`），Git 和非 Git 文件夹都支持。
+- **密钥脱敏与安全剪贴板** — 自动遮盖常见 API Key、`Bearer`/`Basic`/`Token`/`ApiKey` 请求头、`npm_`/`hf_` 令牌、带 `@` 的数据库密码、`.env` 凭证与私钥块；检出未脱敏密钥时拒绝 `check --copy`，默认绝不改动剪贴板。
+- **多任务槽位与自动备份** — 多个并行窗口各存独立的 `.handoff/<任务名>.md` 互不覆盖，旧版自动归档到 `.handoff/history/`，并写入 `.git/info/exclude` 避免污染仓库。
+- **6 端安装与安全回滚** — Windows 双击图形安装/卸载向导（`install.cmd` / `uninstall.cmd`，带覆盖前备份和锁文件回滚），同时支持 Claude Code、Codex、Antigravity、Cursor、GitHub Copilot 与 OpenCode 共享目录（`.agents`）。
+
+<p align="center">
+  <img src="./docs/installer-zh.png" alt="handoff-skills Windows 安装向导" width="460">
+</p>
 
 ## 第一次安装
 

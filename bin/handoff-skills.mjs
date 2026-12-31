@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
 import path from 'node:path';
 import { runRecovery } from '../src/recovery.mjs';
 import {
@@ -8,6 +7,7 @@ import {
   copyToClipboard,
   createOrUpdateHandoff,
   listHandoffSlots,
+  readErrorLogFile,
   readHandoffContent,
   resolveSlotForPickup,
   verifyHandoffDrift,
@@ -273,8 +273,21 @@ function main() {
 
     case 'snap': {
       const slot = args.positional[0] || strFlag(args.flags, 'slot', 's');
-      const errorFile = strFlag(args.flags, 'error-file');
-      const errorLog = errorFile && fs.existsSync(errorFile) ? fs.readFileSync(errorFile, 'utf8') : '';
+      const rawErrorFile = args.flags['error-file'];
+      let errorLog = '';
+      if (rawErrorFile !== undefined) {
+        try {
+          if (typeof rawErrorFile !== 'string' || !rawErrorFile.trim()) {
+            throw new Error('Missing value for --error-file.');
+          }
+          errorLog = readErrorLogFile(rawErrorFile);
+        } catch (err) {
+          if (jsonOut) console.log(JSON.stringify({ ok: false, error: err.message }));
+          else console.error(err.message);
+          process.exitCode = 1;
+          return;
+        }
+      }
       const res = createOrUpdateHandoff({
         cwd,
         slot,
@@ -354,11 +367,22 @@ function main() {
     }
 
     case 'check': {
-      const maxTokRaw = strFlag(args.flags, 'max-tokens');
+      const rawMaxTok = args.flags['max-tokens'];
+      let maxTokens = 1400;
+      if (rawMaxTok !== undefined) {
+        maxTokens = typeof rawMaxTok === 'string' && rawMaxTok.trim() ? Number(rawMaxTok) : NaN;
+        if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+          const message = `Invalid --max-tokens value: ${rawMaxTok === true ? '(missing)' : rawMaxTok}. Expected a positive number.`;
+          if (jsonOut) console.log(JSON.stringify({ ok: false, error: message }));
+          else console.error(message);
+          process.exitCode = 1;
+          return;
+        }
+      }
       const res = checkHandoffFile(cwd, args.positional[0], {
         fix: boolFlag(args.flags, 'fix'),
         refreshMeta: boolFlag(args.flags, 'refresh-meta'),
-        maxTokens: maxTokRaw ? Number(maxTokRaw) : 1400,
+        maxTokens,
         agent: strFlag(args.flags, 'agent') || 'agent',
       });
       if (!res.ok && res.resolution) {

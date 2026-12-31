@@ -10,7 +10,21 @@ Start a new chat or switch coding agents without explaining your task all over a
 1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress and next steps to a file and gives you a link or path.
 2. **New chat, same project** → “Please continue from the handoff.” The next agent reads the file and checks for project changes. If you have several tasks, name the one you want.
 
-**[Download ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [Try it](#try-your-first-handoff) · [Chat unavailable?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
+**[Download Release](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · [Why handoff-skills?](#why-handoff-skills) · [Try it](#try-your-first-handoff) · [Out of quota?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
+
+## Why handoff-skills?
+
+Most `/handoff` skills are plain Markdown prompts. `handoff-skills` bundles a zero-dependency Node.js runtime (`~66 KB`) inside each skill for deterministic safety and recovery:
+
+- **Zero-quota local chat recovery (`recover`)** — Hit a chat limit before saving? Locally browse, preview and confirm recent **Claude Code** or **Codex** sessions for the current project without calling a model (or run `snap rescue` for a file-only snapshot).
+- **SHA-256 drift verification** — `/pickup` verifies branch, `HEAD`, dirty status and file fingerprints (`CLEAN` / `DRIFTED` / `PARTIAL`) across both Git and non-Git workspaces before the next agent edits code.
+- **Secret redaction & opt-in clipboard** — Masks API keys, `Bearer`/`Basic`/`Token`/`ApiKey` headers, `npm_`/`hf_` tokens, URI passwords (including `@`), `.env` secrets and PEM blocks; refuses unsafe `check --copy` and leaves your clipboard untouched by default.
+- **Multi-slot isolation & local history** — Keep parallel tasks in separate `.handoff/<slot>.md` files with automatic backups in `.handoff/history/` and local `.git/info/exclude` entries.
+- **6-client setup with safe rollback** — Windows graphical install/uninstall wizard (`install.cmd` / `uninstall.cmd`) with automatic backups and file-lock rollback, plus CLI setup for Claude Code, Codex, Antigravity, Cursor, GitHub Copilot and OpenCode (`.agents`).
+
+<p align="center">
+  <img src="./docs/installer-en.png" alt="handoff-skills Windows setup wizard" width="460">
+</p>
 
 ## First install
 

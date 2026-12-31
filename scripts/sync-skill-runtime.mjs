@@ -75,13 +75,41 @@ function _printAmbiguous(slots) {
 await (async function _main() {
   const [, , sub = 'snap', ...rest] = process.argv;
   if (sub === 'recover') return runRecovery(rest);
+  if (sub === '-h' || sub === '--help' || sub === 'help') {
+    console.log(\`handoff-skills standalone runtime
+
+Usage:
+  node handoff.mjs snap [slot] [--title <text>] [--agent <name>] [--error-file <file>] [--copy]
+  node handoff.mjs recover [--json] [--preview <id> | --save <id> --confirm <code>]
+  node handoff.mjs list
+  node handoff.mjs verify [slot]
+  node handoff.mjs check [slot] [--fix] [--max-tokens <n>] [--refresh-meta] [--copy]
+  node handoff.mjs read [slot] [--plain]
+  node handoff.mjs copy [slot] [--plain]
+  node handoff.mjs done [slot]
+\`);
+    return;
+  }
   const { positional, flags } = _parseArgs(rest);
   const cwd = path.resolve(_str(flags, 'dir') || process.cwd());
   const jsonOut = _bool(flags, 'json');
 
   if (sub === 'snap') {
-    const errorFile = _str(flags, 'error-file');
-    const errorLog = errorFile && fs.existsSync(errorFile) ? fs.readFileSync(errorFile, 'utf8') : '';
+    const rawErrorFile = flags['error-file'];
+    let errorLog = '';
+    if (rawErrorFile !== undefined) {
+      try {
+        if (typeof rawErrorFile !== 'string' || !rawErrorFile.trim()) {
+          throw new Error('Missing value for --error-file.');
+        }
+        errorLog = readErrorLogFile(rawErrorFile);
+      } catch (err) {
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: err.message }));
+        else console.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
+    }
     const res = createOrUpdateHandoff({
       cwd,
       slot: positional[0] || _str(flags, 'slot', 's'),
@@ -130,10 +158,22 @@ await (async function _main() {
   }
 
   if (sub === 'check') {
+    const rawMaxTok = flags['max-tokens'];
+    let maxTokens = 1400;
+    if (rawMaxTok !== undefined) {
+      maxTokens = typeof rawMaxTok === 'string' && rawMaxTok.trim() ? Number(rawMaxTok) : NaN;
+      if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+        const message = \`Invalid --max-tokens value: \${rawMaxTok === true ? '(missing)' : rawMaxTok}. Expected a positive number.\`;
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: message }));
+        else console.error(message);
+        process.exitCode = 1;
+        return;
+      }
+    }
     const res = checkHandoffFile(cwd, positional[0], {
       fix: _bool(flags, 'fix'),
       refreshMeta: _bool(flags, 'refresh-meta'),
-      maxTokens: _str(flags, 'max-tokens') ? Number(_str(flags, 'max-tokens')) : 1400,
+      maxTokens,
       agent: _str(flags, 'agent') || 'agent',
     });
     if (!res.ok && res.resolution) {

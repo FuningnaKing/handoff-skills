@@ -1421,3 +1421,102 @@ test('cross-agent installer: auto-detects agents, installs self-contained runtim
     fs.rmSync(fakeProj, { recursive: true, force: true });
   }
 });
+
+test('redacts Authorization Basic/Token/ApiKey, npm/hf tokens and URI passwords containing @ idempotently', () => {
+  const sample = [
+    'Authorization: Basic dXNlcjpwYXNzMTIzNDU2==',
+    'Authorization: Token my_super_secret_token_999',
+    'Authorization: ApiKey abcdef1234567890',
+    'Authorization: Bearer dXNlcjpwYXNzMTIzNDU2==',
+    'NPM=npm_1234567890abcdefghijklmnopqrstuvwx',
+    'HF=hf_abcdefghijklmnopqrstuvwxyz1234567890',
+    'DATABASE_URL=postgres://admin:p@ss@word@db.internal:5432/app',
+    'QUERY=https://user:pass@example.com?email=a@b.com',
+    'PAIR=postgres://u:p1@h1,redis://:p2@h2',
+    'SAFE_AUTH=Authorization: Basic <your-token>',
+    'SAFE_VAR=Authorization: Token ${API_TOKEN}',
+  ].join('\n');
+
+  const first = redactSecrets(sample);
+  assert.doesNotMatch(first.text, /dXNlcjpwYXNz|my_super_secret_token_999|abcdef1234567890|npm_123456|hf_abcdef|p@ss@word|u:p1@|:p2@|user:pass@/);
+  assert.match(first.text, /Authorization: Basic \[REDACTED:AUTH_CREDENTIAL\]/);
+  assert.match(first.text, /Authorization: Token \[REDACTED:AUTH_CREDENTIAL\]/);
+  assert.match(first.text, /Authorization: ApiKey \[REDACTED:AUTH_CREDENTIAL\]/);
+  assert.match(first.text, /Authorization: Bearer \[REDACTED:BEARER_TOKEN\]$/m);
+  assert.match(first.text, /DATABASE_URL=postgres:\/\/admin:\[REDACTED:URI_PASSWORD\]@db\.internal:5432\/app/);
+  assert.match(first.text, /QUERY=https:\/\/user:\[REDACTED:URI_PASSWORD\]@example\.com\?email=a@b\.com/);
+  assert.match(first.text, /PAIR=postgres:\/\/u:\[REDACTED:URI_PASSWORD\]@h1,redis:\/\/:\[REDACTED:URI_PASSWORD\]@h2/);
+  assert.match(first.text, /SAFE_AUTH=Authorization: Basic <your-token>/);
+  assert.match(first.text, /SAFE_VAR=Authorization: Token \$\{API_TOKEN\}/);
+  assert.equal(redactSecrets(first.text).count, 0);
+});
+
+test('error-file validation, max-tokens validation, malformed meta timestamps, Chinese headings and standalone --help', (t) => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const cwd = workspace(t);
+  const logFile = path.join(cwd, 'run.log');
+  fs.writeFileSync(logFile, 'Error: failed cleanly\n', 'utf8');
+
+  for (const entry of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+    const run = (...args) => spawnSync(process.execPath, [path.join(root, entry), ...args], {
+      cwd, encoding: 'utf8', windowsHide: true,
+    });
+
+    // Standalone scripts and main CLI all support --help
+    for (const flag of ['--help', '-h', 'help']) {
+      const h = run(flag);
+      assert.equal(h.status, 0, `${entry} ${flag}`);
+      assert.match(h.stdout, /snap|Usage/i, `${entry} ${flag}`);
+    }
+
+    // Missing, empty or directory --error-file fails cleanly without writing a handoff or crashing with EISDIR stack
+    const missing = run('snap', 'bad-err', '--error-file', path.join(cwd, 'missing.log'), '--json');
+    assert.equal(missing.status, 1, entry);
+    assert.equal(JSON.parse(missing.stdout).ok, false);
+    assert.match(JSON.parse(missing.stdout).error, /not found/i);
+    assert.equal(fs.existsSync(path.join(cwd, '.handoff', 'bad-err.md')), false);
+
+    const asDir = run('snap', 'dir-err', '--error-file', cwd, '--json');
+    assert.equal(asDir.status, 1, entry);
+    assert.equal(JSON.parse(asDir.stdout).ok, false);
+    assert.match(JSON.parse(asDir.stdout).error, /not a regular file/i);
+    assert.equal(asDir.stderr, '');
+
+    const noVal = run('snap', 'noval-err', '--error-file', '--json');
+    assert.equal(noVal.status, 1, entry);
+    assert.equal(JSON.parse(noVal.stdout).ok, false);
+
+    // Valid error-file still attaches cleanly
+    const good = run('snap', 'good-err', '--error-file', logFile, '--json');
+    assert.equal(good.status, 0, entry);
+    assert.match(JSON.parse(good.stdout).markdown, /Error: failed cleanly/);
+
+    // Invalid --max-tokens values fail cleanly
+    for (const badArgs of [['check', 'good-err', '--max-tokens', 'abc'], ['check', 'good-err', '--max-tokens', '0'], ['check', 'good-err', '--max-tokens']]) {
+      const res = run(...badArgs, '--json');
+      assert.equal(res.status, 1, `${entry} ${badArgs.join(' ')}`);
+      assert.equal(JSON.parse(res.stdout).ok, false);
+      assert.match(JSON.parse(res.stdout).error, /max-tokens/i);
+    }
+  }
+
+  // Malformed updatedAt in sidecar falls back to file mtime instead of NaN
+  const metaPath = path.join(cwd, '.handoff', '.meta', 'good-err.json');
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  meta.updatedAt = 'not-a-valid-date';
+  fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+  const listed = listHandoffSlots(cwd);
+  assert.equal(Number.isFinite(listed[0].updatedMs), true);
+  const cliList = spawnSync(process.execPath, [path.join(root, 'bin/handoff-skills.mjs'), 'list'], {
+    cwd, encoding: 'utf8', windowsHide: true,
+  });
+  assert.doesNotMatch(cliList.stdout, /NaN/);
+
+  // Chinese section headings pass check without false missing-section warnings
+  const cnPath = path.join(cwd, '.handoff', 'cn-headings.md');
+  fs.writeFileSync(cnPath, '# Handoff: 中文\n\n## 1. 目标与现状\n- a\n\n## 3. 踩过的坑\n- b\n\n## 4. 下一步\n- c\n', 'utf8');
+  const cnCheck = checkHandoffFile(cwd, 'cn-headings', { maxTokens: Number.NaN });
+  assert.equal(cnCheck.ok, true);
+  assert.equal(cnCheck.maxTokens, 1400);
+  assert.deepEqual(cnCheck.warnings, []);
+});

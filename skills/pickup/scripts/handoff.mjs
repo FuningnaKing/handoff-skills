@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// handoff-skills v0.1.4
+// handoff-skills v0.1.5
 // Auto-generated standalone runtime for handoff-skills (zero dependencies).
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -72,18 +72,33 @@ const SECRET_RULES = [
     replace: '[REDACTED:STRIPE_KEY]',
   },
   {
+    name: 'NPM_TOKEN',
+    re: /\bnpm_[A-Za-z0-9]{30,}\b/g,
+    replace: '[REDACTED:NPM_TOKEN]',
+  },
+  {
+    name: 'HF_TOKEN',
+    re: /\bhf_[A-Za-z0-9]{25,}\b/g,
+    replace: '[REDACTED:HF_TOKEN]',
+  },
+  {
     name: 'JWT_TOKEN',
     re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replace: '[REDACTED:JWT]',
   },
   {
     name: 'BEARER_TOKEN',
-    re: /\b(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})\b/gi,
+    re: /\b(Bearer[ \t]+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])/gi,
     replace: '$1[REDACTED:BEARER_TOKEN]',
   },
   {
+    name: 'AUTH_HEADER_CREDENTIAL',
+    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey|Digest)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
+    replace: '$1[REDACTED:AUTH_CREDENTIAL]',
+  },
+  {
     name: 'URI_CREDENTIAL',
-    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi,
+    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)((?:[^\s/?#"'`<>,;)\]]+|[^@\s/]+))(@)/gi,
     replace: '$1[REDACTED:URI_PASSWORD]$3',
   },
 ];
@@ -235,6 +250,21 @@ function plainHandoff(markdown) {
     output.push(text);
   }
   return output.join('\n');
+}
+
+function readErrorLogFile(errorFile) {
+  if (!errorFile) return '';
+  let stat;
+  try {
+    stat = fs.statSync(errorFile);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error(`Error file not found: ${errorFile}`);
+    throw new Error(`Cannot access error file: ${errorFile} (${err.code || err.message})`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Error file is not a regular file: ${errorFile}`);
+  }
+  return fs.readFileSync(errorFile, 'utf8');
 }
 
 function readHandoffContent(mdPath, plain = false) {
@@ -809,11 +839,13 @@ function listHandoffSlots(cwd = process.cwd()) {
     const stat = fs.statSync(mdPath);
     const content = fs.readFileSync(mdPath, 'utf8');
     const titleMatch = content.match(/^#\s+Handoff:\s*(.+)$/m);
+    const parsedMs = typeof meta?.updatedAt === 'string' ? Date.parse(meta.updatedAt) : NaN;
+    const validMetaTime = Number.isFinite(parsedMs);
     items.push({
       slot,
       title: redactSecrets(meta?.title || (titleMatch ? titleMatch[1].trim() : slot)).text,
-      updatedAt: meta?.updatedAt || stat.mtime.toISOString(),
-      updatedMs: meta?.updatedAt ? Date.parse(meta.updatedAt) : stat.mtimeMs,
+      updatedAt: validMetaTime ? meta.updatedAt : stat.mtime.toISOString(),
+      updatedMs: validMetaTime ? parsedMs : stat.mtimeMs,
       branch: meta?.branch || null,
       headSha: meta?.headSha || null,
       tokensEstimate: estimateTokens(content),
@@ -1018,7 +1050,7 @@ function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
  * and refreshes drift metadata to match the current workspace.
  */
 function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) {
-  const maxTokens = options.maxTokens ?? 1400;
+  const maxTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : 1400;
   const resolved = resolveSlotForPickup(cwd, slotSelector);
   if (resolved.status !== 'matched') {
     return { ok: false, resolution: resolved };
@@ -1069,9 +1101,9 @@ function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) 
   }
 
   const requiredPatterns = [
-    { label: 'Goal', re: /^##\s+.*goal/im },
-    { label: 'Dead Ends', re: /^##\s+.*(?:dead\s*ends?|rejected|do\s*not\s*retry)/im },
-    { label: 'Next Steps', re: /^##\s+.*next\s*step/im },
+    { label: 'Goal', re: /^##\s+.*(?:goal|目标|现状|任务)/im },
+    { label: 'Dead Ends', re: /^##\s+.*(?:dead\s*ends?|rejected|do\s*not\s*retry|踩过的?坑|失败|死胡同|勿重试|不要重试)/im },
+    { label: 'Next Steps', re: /^##\s+.*(?:next\s*step|下一步|后续)/im },
   ];
   for (const req of requiredPatterns) {
     if (!req.re.test(content)) {
@@ -1251,11 +1283,19 @@ function hidden(part) {
     part?.hidden || part?.phase === 'analysis' || part?.channel === 'analysis';
 }
 
+// Unambiguous client-injected tags vs generic wrapper tags that must form a
+// line-anchored block so inline dev prose like `<command>` or `<image ...>`
+// is preserved during recovery.
+const INJECTED_CLIENT_CONTEXT =
+  /(?:^|\n)[ \t]*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|user_instructions|system-reminder|local-command(?:-[a-z0-9_-]+)?|command-(?:name|message|args)|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file)(?:[\s>]|$)/i;
+const INJECTED_GENERIC_BLOCK =
+  /(?:^|\n)[ \t]*<(instructions|system|image|attachment|think(?:ing)?)(?:[ \t][^>\n]*)?>[\s\S]*?<\/\1>|^<(?:image|attachment)(?:[ \t][^>\n]*)?\/?>$/i;
+
 function cleanText(text) {
   const clean = stripVTControlCharacters(text).replace(/\r\n?|\u2028|\u2029/g, '\n')
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').trim();
   // Reject injected client context even when a visible turn has other blocks.
-  if (/(?:^|\n)\s*# AGENTS\.md instructions|<(?:environment_context|permissions instructions|developer_instructions|instructions|system(?:-reminder)?|local-command|command|user_instructions|turn_aborted|subagent_notification|app-context|skills_instructions|collaboration_mode|task-notification|tool_result|ide_opened_file|image|attachment|think(?:ing)?)[\s>_-]/i.test(clean)) return '';
+  if (INJECTED_CLIENT_CONTEXT.test(clean) || INJECTED_GENERIC_BLOCK.test(clean)) return '';
   return clean;
 }
 
@@ -1561,13 +1601,41 @@ function _printAmbiguous(slots) {
 await (async function _main() {
   const [, , sub = 'snap', ...rest] = process.argv;
   if (sub === 'recover') return runRecovery(rest);
+  if (sub === '-h' || sub === '--help' || sub === 'help') {
+    console.log(`handoff-skills standalone runtime
+
+Usage:
+  node handoff.mjs snap [slot] [--title <text>] [--agent <name>] [--error-file <file>] [--copy]
+  node handoff.mjs recover [--json] [--preview <id> | --save <id> --confirm <code>]
+  node handoff.mjs list
+  node handoff.mjs verify [slot]
+  node handoff.mjs check [slot] [--fix] [--max-tokens <n>] [--refresh-meta] [--copy]
+  node handoff.mjs read [slot] [--plain]
+  node handoff.mjs copy [slot] [--plain]
+  node handoff.mjs done [slot]
+`);
+    return;
+  }
   const { positional, flags } = _parseArgs(rest);
   const cwd = path.resolve(_str(flags, 'dir') || process.cwd());
   const jsonOut = _bool(flags, 'json');
 
   if (sub === 'snap') {
-    const errorFile = _str(flags, 'error-file');
-    const errorLog = errorFile && fs.existsSync(errorFile) ? fs.readFileSync(errorFile, 'utf8') : '';
+    const rawErrorFile = flags['error-file'];
+    let errorLog = '';
+    if (rawErrorFile !== undefined) {
+      try {
+        if (typeof rawErrorFile !== 'string' || !rawErrorFile.trim()) {
+          throw new Error('Missing value for --error-file.');
+        }
+        errorLog = readErrorLogFile(rawErrorFile);
+      } catch (err) {
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: err.message }));
+        else console.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
+    }
     const res = createOrUpdateHandoff({
       cwd,
       slot: positional[0] || _str(flags, 'slot', 's'),
@@ -1616,10 +1684,22 @@ await (async function _main() {
   }
 
   if (sub === 'check') {
+    const rawMaxTok = flags['max-tokens'];
+    let maxTokens = 1400;
+    if (rawMaxTok !== undefined) {
+      maxTokens = typeof rawMaxTok === 'string' && rawMaxTok.trim() ? Number(rawMaxTok) : NaN;
+      if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+        const message = `Invalid --max-tokens value: ${rawMaxTok === true ? '(missing)' : rawMaxTok}. Expected a positive number.`;
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: message }));
+        else console.error(message);
+        process.exitCode = 1;
+        return;
+      }
+    }
     const res = checkHandoffFile(cwd, positional[0], {
       fix: _bool(flags, 'fix'),
       refreshMeta: _bool(flags, 'refresh-meta'),
-      maxTokens: _str(flags, 'max-tokens') ? Number(_str(flags, 'max-tokens')) : 1400,
+      maxTokens,
       agent: _str(flags, 'agent') || 'agent',
     });
     if (!res.ok && res.resolution) {
