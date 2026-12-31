@@ -594,6 +594,221 @@ test('check distinguishes pitfalls from dead ends and catches deleted or empty s
   assert.deepEqual(check('## 1. 目标\n审查\n## 3. 踩过的坑\n无\n## 4. 下一步\n预览\n'), []);
 });
 
+test('check ignores headings in examples, comments and logs, and flags comment-only sections', t => {
+  const cwd = workspace(t);
+  const { mdPath, markdown } = createOrUpdateHandoff({ cwd, slot: 'audit', goal: 'Review',
+    userInstructions: 'Discuss only', verified: 'Submit', pitfalls: 'Wraps', deadEnds: 'None', nextSteps: 'Preview' });
+  const check = text => {
+    fs.writeFileSync(mdPath, text);
+    return checkHandoffFile(cwd, 'audit').warnings;
+  };
+  const missing = markdown.replace(/^## 4\..*\nWraps\n/m, '');
+  for (const [start, end] of [['<!--', '-->'], ['~~~md', '~~~'], ['````md', '````']]) {
+    const example = [start, '## 4. Pitfalls', 'sample', end].join('\n');
+    assert.deepEqual(check(missing.replace('Submit', example)), ['Missing recommended section: "Pitfalls"']);
+  }
+  assert.deepEqual(check(markdown.replace('Discuss only', '<!-- TODO -->\n<!-- pending\nreview -->')),
+    ['Empty recommended section: "Prior User Instructions"']);
+  assert.deepEqual(check(markdown.replace('Wraps', '<!-- note --> None <!-- done -->')), []);
+  assert.deepEqual(check(markdown + '\n> <!-- Fill in example -->'), []);
+  assert.deepEqual(check(markdown.replace('Submit', '~~~\n<!-- Fill in example -->\n~~~')), []);
+  assert.deepEqual(check(markdown.replace('Submit', 'Use `<!--` to start a comment')), []);
+});
+
+test('check recognizes modern unnumbered sections while accepting older Chinese headings', t => {
+  const cwd = workspace(t);
+  const { mdPath, markdown } = createOrUpdateHandoff({ cwd, slot: 'audit', goal: 'Review',
+    userInstructions: 'Discuss only', verified: 'Submit', pitfalls: 'Wraps', deadEnds: 'None', nextSteps: 'Preview' });
+  const check = text => {
+    fs.writeFileSync(mdPath, text.replaceAll('\n', '\r\n'));
+    return checkHandoffFile(cwd, 'audit').warnings;
+  };
+  const plain = markdown.replace(/^## \d+\. /gm, '## ');
+  const missing = plain.replace(/^## Pitfalls.*\nWraps\n/m, '');
+  assert.deepEqual(check(missing + '## Pitfalls\nlog'), ['Missing recommended section: "Pitfalls"']);
+  assert.deepEqual(check(plain.replace(/^## Prior User.*\nDiscuss only\n/m, '')),
+    ['Missing recommended section: "Prior User Instructions"']);
+  assert.deepEqual(check('## 目标\n继续\n## 用户之前的嘱咐\n无\n## 踩过的坑\n无\n## 下一步\n测试'),
+    ['Missing recommended section: "Dead Ends"']);
+  assert.deepEqual(check('## 目标\n继续\n## 踩过的坑\n无\n## 下一步\n测试'), []);
+});
+
+test('redaction handles Chinese punctuation and sensitive URL parameters without losing adjacent data', () => {
+  for (const input of ['日志：DB_PASSWORD=DemoSecret', '注意，密码：DemoSecret', '“密码”：DemoSecret',
+    'note:DB_PASSWORD=DemoSecret', '链接：https://example.test/?access_token=DemoSecret&view=1',
+    'https://example.test/?view=1&api_key=DemoSecret#tab', 'https://example.test/#token=DemoSecret',
+    'https://demo:p@ss,DemoSecret@example.test/api', 'https://demo:p@ss;DemoSecret@example.test/api']) {
+    const result = redactSecrets(input);
+    assert.doesNotMatch(result.text, /DemoSecret/, input);
+    assert.equal(redactSecrets(result.text).count, 0, input);
+  }
+  const url = '[open](https://example.test/?token=abc&view=1&password=xyz#tab) keep';
+  assert.equal(redactSecrets(url).text, '[open](https://example.test/?token=[REDACTED:SECRET]&view=1&password=[REDACTED:SECRET]#tab) keep');
+  const safe = 'https://example.test/?max_tokens=100&token_count=20&value=abc';
+  assert.equal(redactSecrets(safe).text, safe);
+});
+
+test('explicit authorization headers are masked in short and JSON forms', () => {
+  for (const scheme of ['Basic', 'Bearer', 'Token', 'ApiKey', 'Digest']) {
+    const value = scheme === 'Digest' ? 'username="demo", response="DemoSecret"' : 'Ab12';
+    const header = scheme + ' ' + value;
+    const json = JSON.stringify({ Authorization: header, version: 2 });
+    for (const input of [json, 'Authorization: ' + header]) {
+      const result = redactSecrets(input);
+      assert.doesNotMatch(result.text, /Ab12|DemoSecret/, input);
+      assert.equal(redactSecrets(result.text).count, 0, input);
+      if (input === json) assert.equal(JSON.parse(result.text).version, 2);
+    }
+  }
+  for (const safe of ['Bearer mode', 'Authorization: Basic <your-token>',
+    '{"Authorization":"Bearer ${MY_TOKEN}"}', 'Authorization: Token [REDACTED:AUTH_CREDENTIAL]']) {
+    assert.equal(redactSecrets(safe).text, safe);
+  }
+});
+
+test('redaction preserves fields after quoted headers and masks credentials inside nested links', () => {
+  for (const input of [
+    'Authorization: Basic `DemoSecret`',
+    'Authorization: ApiKey id:DemoSecret',
+    'Authorization: Bearer "DemoSecret" next',
+    'https://example.test/?next=https://login.test/?token=DemoSecret&after=1',
+    'https://example.test/?a=1&amp;api_key=DemoSecret&after=1',
+    'https://example.test/?token=one&token=DemoSecret&after=1',
+  ]) {
+    const result = redactSecrets(input);
+    assert.doesNotMatch(result.text, /DemoSecret/, input);
+    assert.equal(redactSecrets(result.text).count, 0, input);
+    if (input.includes('&after=')) assert.match(result.text, /&after=1$/);
+  }
+  for (const fields of [
+    { Authorization: ' Bearer DemoSecret' },
+    { header: 'Authorization: Digest username="demo", response="DemoSecret"' },
+    { Authorization: 'Token id:DemoSecret' },
+    { url: 'https://example.test/?access_token=DemoSecret&view=1' },
+  ]) {
+    const result = redactSecrets(JSON.stringify({ ...fields, version: 2 }));
+    assert.doesNotMatch(result.text, /DemoSecret/);
+    assert.equal(JSON.parse(result.text).version, 2);
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const line of ['https://example.test/?token=${DEMO}&after=1', 'Authorization: Bearer "${DEMO}"',
+    'Authorization: Basic <your-credentials>', 'https://example.test/?token_count=1&max_tokens=3']) {
+    assert.equal(redactSecrets(line).text, line);
+  }
+});
+
+test('redaction preserves JSON log fields, hyphenated query keys and Chinese quotes', () => {
+  for (const msg of [
+    'log: Authorization: Digest username="demo", response="DemoSecret"',
+    'log: Authorization: Basic "DemoSecret"',
+    'log: DB_PASSWORD=DemoSecret',
+    '注意，密码：DemoSecret',
+    'https://e.test/?access-token=DemoSecret&next=1',
+  ]) {
+    const input = '> ' + JSON.stringify({ msg, version: 2, keep: '中文' });
+    const result = redactSecrets(input);
+    assert.doesNotMatch(result.text, /DemoSecret/, msg);
+    const parsed = JSON.parse(result.text.slice(2));
+    assert.equal(parsed.version, 2);
+    assert.equal(parsed.keep, '中文');
+    assert.equal(redactSecrets(result.text).count, 0, msg);
+    if (msg.startsWith('http')) assert.match(parsed.msg, /&next=1$/);
+  }
+  for (const value of ["don'tDemoSecret", 'my(secret)DemoSecret', 'DemoSecret']) {
+    const result = redactSecrets('[open](https://e.test/?access-token=' + value + '&view=1) next');
+    assert.equal(result.text, '[open](https://e.test/?access-token=[REDACTED:SECRET]&view=1) next');
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const [open, close] of [['“', '”'], ['‘', '’']]) {
+    const result = redactSecrets('注意，密码：' + open + 'DemoSecret' + close + '，下一步');
+    assert.equal(result.text, '注意，密码：' + open + '[REDACTED:SECRET]' + close + '，下一步');
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+});
+
+test('redaction keeps nested secrets private and preserves formatted JSON logs', () => {
+  for (const input of [
+    'DB_PASSWORD=\'{"x":"DemoSecret"}\'',
+    'DB_PASSWORD={"x":"DemoSecret","y":"MoreSecret"}',
+    '密码：“don’tDemoSecret”，下一步',
+    '密码：‘带“号”DemoSecret’，下一步',
+  ]) {
+    const result = redactSecrets(input);
+    assert.doesNotMatch(result.text, /DemoSecret|MoreSecret/, input);
+    if (input.startsWith('密码')) assert.match(result.text, /，下一步$/);
+    assert.equal(redactSecrets(result.text).count, 0, input);
+  }
+  for (const indent of [0, 2]) {
+    const fields = {
+      msg: 'log: DB_PASSWORD=DemoSecret',
+      header: 'log: Authorization: Digest username="demo", response="MoreSecret"',
+      password: 'DemoSecret', 'api.key': 'MoreSecret', token: 123456, version: 2, keep: '中文',
+    };
+    const result = redactSecrets(JSON.stringify(fields, null, indent));
+    assert.doesNotMatch(result.text, /DemoSecret|MoreSecret|123456/);
+    const parsed = JSON.parse(result.text);
+    assert.equal(parsed.version, 2);
+    assert.equal(parsed.keep, '中文');
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+});
+
+test('redaction handles structured values, split headers and dotted URL keys', () => {
+  const secret = { list: ['DemoSecret', { escaped: '}"[\\MoreSecret' }] };
+  for (const value of [secret, secret.list]) {
+    for (const indent of [0, 2]) {
+      const input = JSON.stringify({ token: value, keep: 2 }, null, indent);
+      const result = redactSecrets(input);
+      assert.doesNotMatch(result.text, /DemoSecret|MoreSecret/);
+      assert.deepEqual(JSON.parse(result.text), { token: '[REDACTED:SECRET]', keep: 2 });
+      assert.equal(redactSecrets(result.text).count, 0);
+    }
+    const env = redactSecrets('DB_PASSWORD=' + JSON.stringify(value, null, 2) + '\nKEEP=1');
+    assert.doesNotMatch(env.text, /DemoSecret|MoreSecret/);
+    assert.match(env.text, /\nKEEP=1$/);
+    assert.equal(redactSecrets(env.text).count, 0);
+  }
+  const header = redactSecrets('{"Authorization":\n "Basic DemoSecret","next":true}');
+  assert.doesNotMatch(header.text, /DemoSecret/);
+  assert.equal(JSON.parse(header.text).next, true);
+  assert.equal(redactSecrets(header.text).count, 0);
+  assert.equal(redactSecrets('https://e.test/?api.key=DemoSecret&view=1').text,
+    'https://e.test/?api.key=[REDACTED:SECRET]&view=1');
+});
+
+test('redaction preserves string arrays and handles multiline assignments in JSON log messages', () => {
+  for (const msg of [
+    'DB_PASSWORD=' + JSON.stringify({ nested: ['DemoSecret'] }, null, 2),
+    'params: ' + JSON.stringify({ token: ['DemoSecret'], keep: 2 }, null, 2),
+    'api.key=DemoSecret',
+    'Authorization: Digest username="demo", response="DemoSecret"',
+  ]) {
+    for (const value of [msg, [msg, 'keep'], ['keep', msg]]) {
+      const result = redactSecrets(JSON.stringify({ msg: value, keep: 1 }));
+      assert.doesNotMatch(result.text, /DemoSecret/);
+      const parsed = JSON.parse(result.text);
+      assert.equal(parsed.keep, 1);
+      if (Array.isArray(value)) assert.equal(parsed.msg[value.indexOf('keep')], 'keep');
+      assert.equal(redactSecrets(result.text).count, 0);
+    }
+  }
+});
+
+test('handoff fields, plain reads and check --fix mask credentials consistently', t => {
+  const cwd = workspace(t);
+  const userInstructions = '注意，密码：DemoSecret';
+  const pitfalls = '请求：https://example.test/?access_token=DemoSecret&view=1\n{"Authorization":"Bearer DemoSecret"}';
+  const saved = createOrUpdateHandoff({ cwd, slot: 'private', userInstructions, pitfalls });
+  assert.doesNotMatch(saved.markdown, /DemoSecret/);
+  assert.equal(checkHandoffFile(cwd, 'private').secretsFound, 0);
+  fs.appendFileSync(saved.mdPath, userInstructions + '\n' + pitfalls);
+  assert.equal(checkHandoffFile(cwd, 'private').ok, false);
+  for (const plain of [true, false]) assert.doesNotMatch(readHandoffContent(saved.mdPath, plain).text, /DemoSecret/);
+  assert.equal(checkHandoffFile(cwd, 'private', { fix: true }).ok, true);
+  assert.doesNotMatch(fs.readFileSync(saved.mdPath, 'utf8'), /DemoSecret/);
+  assert.equal(checkHandoffFile(cwd, 'private').secretsFound, 0);
+});
+
 test('snap retains Markdown bullet arguments as section text instead of treating them as slot names', (t) => {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));

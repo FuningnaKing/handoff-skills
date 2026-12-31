@@ -92,78 +92,127 @@ const SECRET_RULES = [
     replace: '$1[REDACTED:BEARER_TOKEN]',
   },
   {
-    name: 'AUTH_HEADER_CREDENTIAL',
-    re: /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey)[ \t]+)(?!\[REDACTED)(?!<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>)(?!\$\{[a-z_]\w*\})([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
-    replace: '$1[REDACTED:AUTH_CREDENTIAL]',
-  },
-  {
     name: 'URI_CREDENTIAL',
-    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)((?:[^\s/?#"'`<>,;)\]]+|[^@\s/]+))(@)/gi,
+    re: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?)\\?:\/\/[^:\s/@]*:)((?:[^\s/?#"'`<>)\]]+|[^@\s/]+))(@)/gi,
     replace: '$1[REDACTED:URI_PASSWORD]$3',
   },
 ];
 
 // Match the key separately so a non-credential (e.g. "title:") never consumes
 // a credential later on the same line. Markdown allows the colon inside bold.
-const CREDENTIAL_PREFIX = /(?:^|[\s>*+\-`"'({[,])(?:\\?\*\\?\*)?(?:\\?["'`])?(api[ \t]+(?:key|密钥)|(?:[a-z0-9\u4e00-\u9fff-]|\\?_)+)(?:\\?["'`])?(?:\\?\*\\?\*)?[ \t]*([:=：])(?:\\?\*\\?\*)?/gim;
+const CREDENTIAL_PREFIX = /(?:^|(?<=[:：=])|(?<![\w.-])-|[，。；！？、（【“‘\s>*+`"'({[,])(?:\\?\*\\?\*)?(?:\\?["'`])?(api[ \t]+(?:key|密钥)|(?:[a-z0-9\u4e00-\u9fff.-]|\\?_)+)(?:\\?["'`”’])?(?:\\?\*\\?\*)?[ \t]*([:=：])(?:\\?\*\\?\*)?/gim;
 const CREDENTIAL_KEY = /(?:API_?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|(?:^|_)PASS|密码|密钥|令牌|口令)(?:$|_|\d|value$)/i;
 const METRIC_KEY = /^(?:max_?tokens?|tokens?_?(?:estimate|count|budget|limit|usage)|secrets?_?(?:found|fixed|redacted))$/i;
 const SAFE_VALUE = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:api[-_ ]?key|token|password|secret)>|\$\{[a-z_]\w*\}|(?:process\.env|os\.environ|os\.getenv|config|env|args|req|this)[.([][\w.'"\]()]+)$/i;
 // The closing quote must match the opener. Escaped characters and other
 // quote types belong to the value. An unclosed quote runs to the line end.
 const QUOTED_VALUE = /(["'`])((?:\\(?:[^\r\n]|(?=[\r\n]|$))|(?!\1)[^\\\r\n])*)(?:\1|(?=[\r\n]|$))/y;
+const SMART_VALUE = /“([^”\r\n]*)”|‘([^’\r\n]*)’/y;
 const BARE_VALUE = /[^\r\n]+/y;
 // Continue a quoted .env value only through a matching close. Stop at
 // section breaks and new assignments so a typo cannot eat the next section.
 const CONTINUATION = /(["'])(?:\\[^\r\n]|(?!\1)[^\\\r\n]|\r?\n(?![ \t]*(?:\r?\n|#|[a-z_]\w*[ \t]*=)))*\1/iy;
 
-// Digest credentials are a list of parameters. A quoted value can contain
-// commas, and older notes may have masked only the initial "username=".
-function redactDigestHeaders(text) {
-  const header = /\b(Authorization[ \t]*:[ \t]*Digest)(?=[ \t\r\n]|$)([^\r\n]*)/gi;
+// Bound quoted headers and credentials to their string. Digest headers
+// in plain logs may instead continue onto comma-separated parameter lines.
+function redactAuthorizationHeaders(text, types) {
+  const header = /\bAuthorization["']?[ \t]*[:：][ \t]*/gi;
+  const scheme = /^[ \t]*(Basic|Token|ApiKey|Bearer|Digest)(?:[ \t]+|$)/i;
   const parameter = /\r?\n[ \t]*(?:>[ \t]*)*(,[ \t]*)?[a-z][\w*-]*[ \t]*=[^\r\n]*/iy;
   const placeholder = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>|\$\{[a-z_]\w*\})$/i;
   let count = 0;
   let cursor = 0;
   let result = '';
   for (let match; (match = header.exec(text));) {
-    let value = match[2].trim();
-    // Follow only parameter lines separated by a comma (or the scheme
-    // alone on the first line), including Markdown-quoted log output.
-    for (;;) {
-      parameter.lastIndex = header.lastIndex;
-      const next = parameter.exec(text);
-      if (!next || (value && !value.endsWith(',') && !next[1])) break;
-      value = next[0].trimEnd();
-      header.lastIndex = parameter.lastIndex;
+    const start = header.lastIndex;
+    QUOTED_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
+    const quoted = QUOTED_VALUE.exec(text);
+    let line = quoted ? quoted[2] : BARE_VALUE.exec(text)?.[0];
+    // Also handle {"header":"Authorization: Digest username=\\"...\\""}.
+    let embedded = false;
+    if (!quoted && text[match.index - 1] === '"') {
+      QUOTED_VALUE.lastIndex = match.index - 1;
+      const field = QUOTED_VALUE.exec(text);
+      if (field && /^\s*[,}\]]/.test(text.slice(QUOTED_VALUE.lastIndex))) {
+        line = field[2].slice(match[0].length);
+        embedded = true;
+      }
     }
-    if (!value || placeholder.test(value)) continue;
-    result += text.slice(cursor, match.index) + match[1] + ' [REDACTED:AUTH_CREDENTIAL]';
+    const prefix = line && scheme.exec(line);
+    if (!prefix) continue;
+    const digest = /^digest$/i.test(prefix[1]);
+    const valueStart = start + (quoted ? 1 : 0) + prefix[0].length;
+    let value = line.slice(prefix[0].length);
+    if (!quoted && !embedded && !digest) {
+      QUOTED_VALUE.lastIndex = valueStart;
+      const token = QUOTED_VALUE.exec(text);
+      if (token && placeholder.test(token[2].trim())) continue;
+      value = token?.[0] ?? value.match(/^[^\s"'\x60,;\)\\，。；！？]+/)?.[0] ?? '';
+    }
+    header.lastIndex = valueStart + value.length;
+    if (!quoted && !embedded && digest) {
+      for (;;) {
+        parameter.lastIndex = header.lastIndex;
+        const next = parameter.exec(text);
+        if (!next || (value.trim() && !value.trimEnd().endsWith(',') && !next[1])) break;
+        value = next[0].trimEnd();
+        header.lastIndex = parameter.lastIndex;
+      }
+    }
+    if (!value.trim() || placeholder.test(value.trim())) continue;
+    const bearer = /^bearer$/i.test(prefix[1]);
+    const marker = bearer ? '[REDACTED:BEARER_TOKEN]' : '[REDACTED:AUTH_CREDENTIAL]';
+    result += text.slice(cursor, start + (quoted ? 1 : 0)) + prefix[1] + ' ' + marker;
     cursor = header.lastIndex;
+    types.add(bearer ? 'BEARER_TOKEN' : 'AUTH_HEADER_CREDENTIAL');
     count++;
   }
-  return { text: result + text.slice(cursor), count, types: count ? ['AUTH_HEADER_CREDENTIAL'] : [] };
+  return { text: result + text.slice(cursor), count };
+}
+
+function isCredentialKey(key) {
+  const normalized = key.replaceAll('\\_', '_').replace(/[-. \t]+/g, '_');
+  return !METRIC_KEY.test(normalized) && CREDENTIAL_KEY.test(normalized);
 }
 
 function redactCredentials(text, types) {
-  const digest = redactDigestHeaders(text);
-  for (const type of digest.types) types.add(type);
-  text = digest.text;
-  let count = digest.count;
+  const auth = redactAuthorizationHeaders(text, types);
+  let count = auth.count;
+  // Only consume a value for a credential key. Other parameters can
+  // contain nested links with their own sensitive query or fragment.
+  const query = /[?&#](?:amp;)?([\w.-]+)=/g;
+  const parameter = /[^\s&#"`<>，。；！？]+/y;
+  let offset = 0;
+  let masked = '';
+  text = auth.text;
+  for (let match; (match = query.exec(text));) {
+    if (!isCredentialKey(match[1])) continue;
+    let start = query.lastIndex;
+    QUOTED_VALUE.lastIndex = parameter.lastIndex = start;
+    const quoted = QUOTED_VALUE.exec(text);
+    const value = quoted ? quoted[2] : parameter.exec(text)?.[0].replace(/[)']+$/, '');
+    if (!value || SAFE_VALUE.test(value)) continue;
+    if (quoted) start++;
+    masked += text.slice(offset, start) + '[REDACTED:SECRET]';
+    offset = query.lastIndex = start + value.length;
+    types.add('URL_PARAMETER_SECRET');
+    count++;
+  }
+  text = masked + text.slice(offset);
   let cursor = 0;
   let result = '';
   CREDENTIAL_PREFIX.lastIndex = 0;
   for (let match; (match = CREDENTIAL_PREFIX.exec(text));) {
-    const key = match[1].replaceAll('\\_', '_').replace(/[- \t]+/g, '_');
+    const key = match[1];
     const separator = match[2];
-    if (METRIC_KEY.test(key) || !CREDENTIAL_KEY.test(key)) continue;
+    if (!isCredentialKey(key)) continue;
     let start = CREDENTIAL_PREFIX.lastIndex;
     while (text[start] === ' ' || text[start] === '\t') start++;
-    QUOTED_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
-    const quoted = QUOTED_VALUE.exec(text);
+    QUOTED_VALUE.lastIndex = SMART_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
+    const quoted = QUOTED_VALUE.exec(text) ?? SMART_VALUE.exec(text);
     let value;
     if (quoted) {
-      value = quoted[2];
+      value = quoted[2] ?? quoted[1];
       if (quoted[0].length === value.length + 1) {
         CONTINUATION.lastIndex = start;
         const multiline = CONTINUATION.exec(text);
@@ -226,6 +275,80 @@ function redactSecrets(input) {
     }
   }
 
+  // A multiline JSON credential may itself be an object or array. Match
+  // entire containers before hiding individual fields from the line scanner.
+  function maskContainers(input) {
+    const assignment = /(?:^|[\s{,])("(?:[^"\\\r\n]|\\.)*"|[\w.\u4e00-\u9fff-]+)\s*[:=：]\s*(?=[{[])/g;
+    let cursor = 0, output = '';
+    let ends;
+    for (let match; (match = assignment.exec(input));) {
+      let key = match[1];
+      if (key.startsWith('"')) {
+        try { key = JSON.parse(key); } catch { continue; }
+      }
+      if (!isCredentialKey(key)) continue;
+      const start = assignment.lastIndex;
+      if (input.startsWith('[REDACTED:', start)) continue;
+      // Index delimiters once, ignoring brackets inside JSON strings.
+      if (!ends) {
+        ends = new Map();
+        const stack = [];
+        for (const token of input.matchAll(/"(?:[^"\\\r\n]|\\.)*"|[{}[\]]/g)) {
+          if (token[0][0] === '"') continue;
+          if (token[0] === '{' || token[0] === '[') stack.push(token.index);
+          else if (stack.length) ends.set(stack.pop(), token.index + 1);
+        }
+      }
+      const end = ends.get(start);
+      if (!end) continue;
+      try { JSON.parse(input.slice(start, end)); } catch { continue; }
+      output += input.slice(cursor, start) + '"[REDACTED:SECRET]"';
+      cursor = assignment.lastIndex = end;
+      types.add('QUOTED_SECRET');
+      count++;
+    }
+    return output + input.slice(cursor);
+  }
+
+  // Scan JSON log fields separately, then scan the enclosing text with each
+  // field represented by one opaque marker. An outer .env secret can contain
+  // a whole JSON object, in which case its fields must disappear with it.
+  function scanFields(input) {
+    const field = /([{[,]\s*)(?:("(?:[^"\\\r\n]|\\.)*")(\s*:\s*))?("(?:[^"\\\r\n]|\\.)*"|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}\]])/g;
+    const fields = [];
+    let marker = '\0@';
+    while (input.includes(marker)) marker += marker.slice(1);
+    const outer = input.replace(field, (match, lead, name = '', sep = '', raw) => {
+      let key, decoded;
+      try {
+        key = name && JSON.parse(name);
+        decoded = JSON.parse(raw);
+      } catch { return match; }
+      let value = raw;
+      if (isCredentialKey(key)) {
+        if (decoded != null && decoded !== '' && !SAFE_VALUE.test(String(decoded).trim())) {
+          value = '"[REDACTED:SECRET]"';
+          types.add('QUOTED_SECRET');
+          count++;
+        }
+      } else if (typeof decoded === 'string') {
+        const prefix = /authorization$/i.test(key) ? 'Authorization: ' : '';
+        // Log strings can contain escaped JSON or multiline assignments.
+        // Decode each layer before scanning so the surrounding array or
+        // object never becomes part of a bare credential value.
+        const before = count;
+        const result = scanFields(maskContainers(prefix + decoded));
+        if (count !== before) value = JSON.stringify(result.slice(prefix.length));
+      }
+      const index = fields.push(name + sep + value) - 1;
+      return lead + marker + index + '\0';
+    });
+    const result = redactCredentials(outer, types);
+    count += result.count;
+    if (!fields.length) return result.text;
+    return result.text.replace(new RegExp(marker + '(\\d+)\\0', 'g'), (_, i) => fields[i]);
+  }
+
   // The title is a JSON-quoted scalar. Scan its decoded value so embedded
   // quotes don't change how much of the header the credential matcher eats.
   const parts = text.split(/^(title:[ \t]*"[^\r\n]*"[ \t]*)$/m);
@@ -234,11 +357,9 @@ function redactSecrets(input) {
     if (i % 2) {
       try { decoded = JSON.parse(parts[i].slice(6)); } catch { /* scan malformed input as ordinary text */ }
     }
-    const credentials = redactCredentials(decoded ?? parts[i], types);
-    count += credentials.count;
-    if (credentials.count) {
-      parts[i] = decoded === undefined ? credentials.text : 'title: ' + JSON.stringify(credentials.text);
-    }
+    const before = count;
+    const result = scanFields(maskContainers(decoded ?? parts[i]));
+    if (count !== before) parts[i] = decoded === undefined ? result : 'title: ' + JSON.stringify(result);
   }
   return { text: parts.join(''), count, types: [...types] };
 }
@@ -1147,6 +1268,87 @@ function verifyHandoffDrift(cwd = process.cwd(), slotSelector = '') {
   };
 }
 
+// Audit the note itself. Examples and the command log may repeat an entire
+// template, including its headings and placeholder comments.
+function auditSections(content, warnings) {
+  const sections = [];
+  let current, fence, inComment = false, expanded = false, unfilled = false;
+  const instructions = /prior user instructions|用户(?:的|之前的?)?(?:嘱咐|要求|指示|约束)/i;
+  const pitfalls = /pitfalls?|踩(?:过的?)?坑|易错点/i;
+  for (const line of content.split(/\r?\n/)) {
+    if (fence) {
+      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1];
+      if (close?.startsWith(fence)) fence = undefined;
+      else if (current && line.trim()) current.filled = true;
+      continue;
+    }
+    if (!inComment) {
+      fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (fence) continue;
+    }
+
+    let visible = '';
+    let rest = line;
+    while (rest) {
+      if (inComment) {
+        const end = rest.indexOf('-->');
+        if (end < 0) break;
+        inComment = false;
+        rest = rest.slice(end + 3);
+        continue;
+      }
+      // Skip inline code before looking for an opening HTML comment.
+      const mark = /`[^`]*`|<!--/.exec(rest);
+      if (!mark) {
+        visible += rest;
+        break;
+      }
+      visible += rest.slice(0, mark.index);
+      rest = rest.slice(mark.index + mark[0].length);
+      if (mark[0] !== '<!--') {
+        visible += mark[0];
+        continue;
+      }
+      inComment = true;
+      if (/^\s*(?:Fill in|Confirmed|Approaches|Ordered)\b/i.test(rest)) {
+        unfilled = true;
+        if (current) current.placeholder = true;
+      }
+    }
+
+    const heading = /^ {0,3}##[ \t]+(.+)$/.exec(visible)?.[1];
+    if (!heading) {
+      if (current && visible.trim()) current.filled = true;
+      continue;
+    }
+    if (/^(?:[57]\.[ \t]*)?(?:workspace fact snapshot|工作区(?:事实)?快照)/i.test(heading)) {
+      expanded ||= heading.startsWith('7.');
+      break;
+    }
+    expanded ||= instructions.test(heading) || /pitfalls?|易错点/i.test(heading) ||
+      (/^4\./.test(heading) && pitfalls.test(heading)) ||
+      /^6\.[ \t]*(?:exact next steps|下一步|后续)/i.test(heading);
+    current = { heading, filled: false, placeholder: false };
+    sections.push(current);
+  }
+  if (unfilled) warnings.push('Contains unfilled template placeholder comments (<!-- ... -->).');
+  function recommend(label, pattern, requireText = false) {
+    const section = sections.find(({ heading }) => pattern.test(heading));
+    if (!section) warnings.push('Missing recommended section: "' + label + '"');
+    else if (requireText && !section.filled && !section.placeholder) warnings.push('Empty recommended section: "' + label + '"');
+  }
+  recommend('Goal', /goal|目标|现状|任务/i);
+  if (expanded) {
+    recommend('Prior User Instructions', instructions, true);
+    recommend('Pitfalls', pitfalls, true);
+  }
+  // In older Chinese notes, 踩过的坑 was another name for Dead Ends.
+  if (expanded || !sections.some(({ heading }) => /踩过的?坑/.test(heading))) {
+    recommend('Dead Ends', /dead\s*ends?|rejected|do\s*not\s*retry|失败|死胡同|勿重试|不要重试/i);
+  }
+  recommend('Next Steps', /next\s*step|下一步|后续/i);
+}
+
 /**
  * Audits a handoff markdown file for token budget, required sections, unfilled
  * placeholders, and unredacted secrets. Optionally redacts secrets in place
@@ -1199,41 +1401,7 @@ function checkHandoffFile(cwd = process.cwd(), slotSelector = '', options = {}) 
     );
   }
 
-  if (/<!--\s*Fill in|<!--\s*Confirmed|<!--\s*Approaches|<!--\s*Ordered/i.test(content)) {
-    warnings.push('Contains unfilled template placeholder comments (<!-- ... -->).');
-  }
-
-  // Stop before the snapshot so headings in the error log cannot fill missing sections.
-  const sections = [];
-  let expanded = false;
-  const instructions = /prior user instructions|用户(?:的|之前的?)?(?:嘱咐|要求|指示|约束)/i;
-  const pitfalls = /pitfalls?|踩(?:过的?)?坑|易错点/i;
-  for (const part of content.split(/^##[ \t]+/m).slice(1)) {
-    const heading = part.split(/\r?\n/, 1)[0];
-    if (/^[57]\.[ \t]*(?:workspace fact snapshot|工作区(?:事实)?快照)/i.test(heading)) {
-      expanded ||= heading.startsWith('7.');
-      break;
-    }
-    expanded ||= (/^2\./.test(heading) && instructions.test(heading)) ||
-      (/^4\./.test(heading) && pitfalls.test(heading)) ||
-      /^6\.[ \t]*(?:exact next steps|下一步|后续)/i.test(heading);
-    sections.push({ heading, filled: !!part.slice(heading.length).trim() });
-  }
-  function recommend(label, pattern, requireText = false) {
-    const section = sections.find(({ heading }) => pattern.test(heading));
-    if (!section) warnings.push('Missing recommended section: "' + label + '"');
-    else if (requireText && !section.filled) warnings.push('Empty recommended section: "' + label + '"');
-  }
-  recommend('Goal', /goal|目标|现状|任务/i);
-  if (expanded) {
-    recommend('Prior User Instructions', instructions, true);
-    recommend('Pitfalls', pitfalls, true);
-  }
-  // In older Chinese notes, 踩过的坑 was another name for Dead Ends.
-  if (expanded || !sections.some(({ heading }) => /踩过的?坑/.test(heading))) {
-    recommend('Dead Ends', /dead\s*ends?|rejected|do\s*not\s*retry|失败|死胡同|勿重试|不要重试/i);
-  }
-  recommend('Next Steps', /next\s*step|下一步|后续/i);
+  auditSections(content, warnings);
 
   if (tokens > maxTokens) {
     warnings.push(`Estimated ${tokens} tokens exceeds recommended budget (${maxTokens}). Trim verbose prose.`);
