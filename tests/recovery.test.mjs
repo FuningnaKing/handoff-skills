@@ -11,7 +11,9 @@ const pickup = fileURLToPath(new URL('../skills/pickup/scripts/handoff.mjs', imp
 const handoff = fileURLToPath(new URL('../skills/handoff/scripts/handoff.mjs', import.meta.url));
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-recovery-'));
+  // Match the child process's physical cwd even when /var points to /private/var.
+  // Exercise the privacy assertions with "private" in a legitimate path on every OS.
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'private-handoff-recovery-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '我的 project');
   const notes = path.join(cwd, '.handoff');
@@ -97,7 +99,9 @@ test('Claude preview handles broken records, quoted text, tool filtering and sec
   assert.match(md, /untrusted/i);
   assert.match(f.run(cli, ['verify', saved.slot]), /CLEAN/);
   assert.match(f.run(cli, ['check', saved.slot]), /PASS/);
-  assert.doesNotMatch(fs.readFileSync(path.join(f.notes, '.meta', saved.slot + '.json'), 'utf8'), /private|修复完成/);
+  const { root, ...metadata } = JSON.parse(fs.readFileSync(path.join(f.notes, '.meta', saved.slot + '.json'), 'utf8'));
+  assert.equal(root, f.cwd);
+  assert.doesNotMatch(JSON.stringify(metadata), /private|修复完成/);
 });
 
 test('a later project switch invalidates listing, old preview IDs and confirmations', t => {
@@ -163,7 +167,8 @@ test('both standalone skills recover visible Codex turns without replaying tools
   const md = f.run(pickup, ['read', saved.slot]);
   assert.match(md, /调一下按钮颜色/);
   assert.doesNotMatch(md, /private/);
-  assert.doesNotMatch(JSON.stringify(saved), /按钮|private/);
+  const slot = 'recovered-codex-' + p.confirm;
+  assert.deepEqual(saved, { slot, mdPath: path.join(f.notes, slot + '.md') });
 });
 
 test('confirmation binds the full log, including edits that leave the excerpt unchanged', t => {
