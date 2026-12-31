@@ -821,6 +821,122 @@ test('doctor requires both skill definitions and both nonempty runtimes', (t) =>
   assert.equal(report().localInstalled, false);
 });
 
+test('uninstall preview, scoped removal and retries leave notes and other skills alone', (t) => {
+  const cwd = workspace(t);
+  const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [cli, 'uninstall', '--json', ...args],
+    { cwd, encoding: 'utf8', windowsHide: true });
+  installSkills({ projectDir: cwd, targets: ['codex', 'agents'] });
+  const base = path.join(cwd, '.codex', 'skills');
+  fs.mkdirSync(path.join(cwd, '.handoff'));
+  fs.writeFileSync(path.join(cwd, '.handoff', 'demo.md'), 'my project');
+  fs.mkdirSync(path.join(base, 'other'));
+  const preview = run('--targets', 'codex', '--dry-run');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.ok(fs.existsSync(path.join(base, 'handoff')));
+  assert.deepEqual(JSON.parse(preview.stdout).removed, []);
+  assert.deepEqual(JSON.parse(preview.stdout).planned.map(r => r.skill), ['handoff', 'pickup']);
+  for (const args of [['--targets'], ['--targets='], ['--targets', ','], ['--target', 'all,typo'],
+    ['--targtes', 'codex'], ['codex'], ['--dry-run=maybe'], ['--dry-run=false'], ['--dir'], ['--targets', 'constructor'],
+    ['--targets', 'codex', '--expect', 'codex/handoff'], ['--expect='], ['--global=false'],
+    ['--global', '--dir', cwd, '--dry-run'],
+    ['--targets', 'codex', '--target', 'all'], ['--targets', 'codex', '--targets', 'all']]) {
+    const invalid = run(...args);
+    assert.equal(invalid.status, 1, args.join(' '));
+    assert.ok(JSON.parse(invalid.stdout).error);
+  }
+  assert.throws(() => uninstallSkills({ projectDir: cwd, targets: [] }));
+  const result = run('--targets', 'codex');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).removed.length, 2);
+  assert.deepEqual(fs.readdirSync(base), ['other']);
+  assert.equal(fs.readFileSync(path.join(cwd, '.handoff', 'demo.md'), 'utf8'), 'my project');
+  assert.ok(fs.existsSync(path.join(cwd, '.agents', 'skills', 'pickup', 'SKILL.md')));
+  assert.deepEqual(JSON.parse(run('-t', 'codex').stdout).removed, []);
+});
+
+test('uninstall preflights all selections and preserves modified, incomplete and extra files', (t) => {
+  const homeDir = workspace(t);
+  const options = { homeDir, scope: 'global', targets: ['claude', 'codex'] };
+  installSkills(options);
+  const pickup = path.join(homeDir, '.codex', 'skills', 'pickup');
+  const note = path.join(pickup, 'SKILL.md');
+  const orig = fs.readFileSync(note, 'utf8');
+  const extra = path.join(pickup, 'scripts', 'notes.txt');
+  const check = () => {
+    assert.throws(() => uninstallSkills(options), /Protected.*pickup/);
+    assert.ok(fs.existsSync(path.join(homeDir, '.claude', 'skills', 'handoff', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(homeDir, '.codex', 'skills', 'handoff', 'SKILL.md')));
+  };
+  fs.writeFileSync(note, 'someone else');
+  check();
+  assert.equal(fs.readFileSync(note, 'utf8'), 'someone else');
+  fs.unlinkSync(note);
+  check();
+  fs.writeFileSync(note, orig.replace(/\r?\n/g, '\r\n'));
+  fs.writeFileSync(extra, 'custom');
+  check();
+  assert.equal(fs.readFileSync(extra, 'utf8'), 'custom');
+  fs.unlinkSync(extra);
+  fs.renameSync(path.join(homeDir, '.codex', 'skills', 'handoff'), path.join(homeDir, 'backup'));
+  assert.equal(uninstallSkills(options).removed.length, 3);
+});
+
+test('uninstall blocks links and permission failures, including changes after preview', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, targets: ['codex'] };
+  installSkills(options);
+  const skill = path.join(projectDir, '.codex/skills/handoff');
+  const file = path.join(skill, 'scripts/handoff.mjs');
+  const real = fs.lstatSync;
+  let blocked;
+  let fail;
+  let checks = 0;
+  try {
+    fs.lstatSync = (name, ...args) => {
+      const current = real(name, ...args);
+      if (name !== blocked || ++checks < fail) return current;
+      if (fail === 2) throw Object.assign(new Error('Access denied'), { code: 'EACCES' });
+      return { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false };
+    };
+    for (blocked of [path.join(projectDir, '.codex'), path.dirname(skill), skill, path.dirname(file),
+      file, path.join(skill, 'SKILL.md')]) {
+      fail = 1;
+      assert.throws(() => uninstallSkills(options), /Protected/);
+      const report = inspectInstallations({ projectDir, homeDir: projectDir });
+      assert.equal(report.find(item => item.target === 'codex').globalUninstall, 'protected');
+    }
+    blocked = file;
+    checks = 0;
+    fail = 2;
+    assert.throws(() => uninstallSkills(options), /Access denied|Protected/);
+    assert.ok(fs.existsSync(file));
+    assert.ok(fs.existsSync(path.join(skill, 'SKILL.md')));
+  } finally {
+    fs.lstatSync = real;
+  }
+});
+
+test('uninstall refuses directory links at every level, including the client root', (t) => {
+  for (const relative of ['.codex', '.codex/skills', '.codex/skills/handoff', '.codex/skills/handoff/scripts']) {
+    const projectDir = workspace(t);
+    const options = { projectDir, targets: ['codex'] };
+    installSkills(options);
+    const link = path.join(projectDir, relative);
+    const outside = path.join(projectDir, 'other');
+    fs.renameSync(link, outside);
+    try {
+      fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (err) {
+      if (err.code === 'EPERM' && process.platform === 'win32') return t.skip('Cannot create junctions in this sandbox');
+      throw err;
+    }
+    assert.throws(() => uninstallSkills(options), /Protected/, relative);
+    assert.ok(fs.lstatSync(link).isSymbolicLink());
+    assert.ok(fs.existsSync(path.join(projectDir, '.codex/skills/handoff/scripts/handoff.mjs')));
+  }
+});
+
 test('Windows installer checks prerequisites, honors selections and protects existing skills',
   { skip: process.platform !== 'win32' }, (t) => {
     const root = workspace(t);
@@ -829,7 +945,7 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     const src = fileURLToPath(new URL('../', import.meta.url));
     fs.mkdirSync(home);
     fs.mkdirSync(cwd);
-    fs.copyFileSync(path.join(src, 'install.cmd'), path.join(cwd, 'install.cmd'));
+    for (const file of ['install.cmd', 'uninstall.cmd']) fs.copyFileSync(path.join(src, file), path.join(cwd, file));
     // Windows ignores environment key casing, but a spread copy of process.env does not.
     // Give the launcher a private home and only the Node version running this test.
     const system32 = path.join(process.env.SystemRoot, 'System32');
@@ -841,17 +957,17 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     const options = { cwd, windowsHide: true, encoding: 'utf8', input: '\r\n', timeout: 15000 };
     assert.equal(execFileSync(process.execPath, ['-p', 'require("node:os").homedir()'],
       { ...options, env }).trim(), home);
-    const run = (vars = env) => {
+    const run = (vars = env, launcher = 'install.cmd') => {
       // Cold PowerShell + WPF startup can exceed 15s on hosted Windows runners.
       const action = vars.HANDOFF_TEST_ACTION;
       const timeout = action ? 90_000 : options.timeout;
       const start = Date.now();
-      const result = spawnSync('cmd.exe', ['/d', '/c', '.\\install.cmd'], { ...options, env: vars, timeout });
+      const result = spawnSync('cmd.exe', ['/d', '/c', '.\\' + launcher], { ...options, env: vars, timeout });
       const elapsed = Date.now() - start;
       if (action) t.diagnostic(`Windows installer (${action}): ${elapsed}ms`);
       if (result.error) {
         throw new Error([
-          `install.cmd (${action || 'prerequisites'}) failed after ${elapsed}ms (limit ${timeout}ms)`,
+          `${launcher} (${action || 'prerequisites'}) failed after ${elapsed}ms (limit ${timeout}ms)`,
           result.error.message, `status=${result.status} signal=${result.signal}`,
           result.stdout, result.stderr,
         ].join('\n'), { cause: result.error });
@@ -861,6 +977,7 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     const incomplete = run();
     assert.equal(incomplete.status, 1);
     assert.match(incomplete.stdout, /Extract the entire ZIP/);
+    assert.match(run(env, 'uninstall.cmd').stdout, /Extract the entire ZIP/);
     for (const item of ['bin', 'src', 'skills']) {
       fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
@@ -872,16 +989,17 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     const entry = path.join(cwd, 'src', 'install-windows.ps1');
     fs.renameSync(entry, path.join(cwd, 'src', 'actual-installer.ps1'));
     fs.copyFileSync(path.join(src, 'tests', 'windows-installer.ps1'), entry);
-    const exercise = (action, expected) => {
-      const result = run({ ...env, HANDOFF_TEST_ACTION: action });
+    const exercise = (action, expected, launcher = 'install.cmd') => {
+      const result = run({ ...env, HANDOFF_TEST_ACTION: action }, launcher);
       assert.equal(result.status, 0, action + '\n' + result.stdout + result.stderr);
       const report = inspectInstallations({ homeDir: home, projectDir: cwd });
       for (const item of report) {
-        assert.equal(fs.existsSync(item.globalDir), expected.includes(item.target), item.target);
+        if (launcher === 'install.cmd') assert.equal(fs.existsSync(item.globalDir), expected.includes(item.target), item.target);
         assert.equal(item.globalInstalled, expected.includes(item.target), item.target);
       }
     };
     exercise('cancel', []);
+    exercise('empty', [], 'uninstall.cmd');
     for (const app of ['.claude', '.codex']) fs.mkdirSync(path.join(home, app));
     exercise('single', ['codex']);
     const skill = path.join(home, '.codex', 'skills', 'pickup', 'SKILL.md');
@@ -890,7 +1008,17 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     assert.equal(fs.statSync(skill).mtimeMs, modified);
     fs.writeFileSync(skill, 'user version');
     exercise('retry', ['claude', 'codex', 'cursor', 'agents']);
+    exercise('switch', ['claude', 'codex', 'cursor', 'agents']);
+    // A second skill appeared after the user reviewed a partial install.
+    fs.renameSync(path.join(home, '.claude/skills/pickup'), path.join(home, 'saved-pickup'));
+    exercise('changed', ['claude', 'codex', 'cursor', 'agents'], 'uninstall.cmd');
+    exercise('remove-one', ['codex', 'cursor', 'agents'], 'uninstall.cmd');
+    exercise('remove-rest', ['codex'], 'uninstall.cmd');
     assert.equal(fs.readFileSync(skill, 'utf8'), 'user version');
+    assert.ok(fs.existsSync(path.join(home, '.codex/skills/handoff/SKILL.md')));
+    for (const client of ['.claude', '.cursor', '.agents']) {
+      assert.deepEqual(fs.readdirSync(path.join(home, client, 'skills')), []);
+    }
   });
 
 test('cross-agent installer: auto-detects agents, installs self-contained runtime, uninstalls cleanly', () => {

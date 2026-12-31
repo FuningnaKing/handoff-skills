@@ -1,5 +1,11 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "mode="
+set "launcher=install.cmd"
+if /i "%~1"=="--uninstall" (
+  set "mode=-Uninstall"
+  set "launcher=uninstall.cmd"
+)
 echo handoff-skills    /handoff + /pickup
 echo.
 if not exist "%~dp0bin\handoff-skills.mjs" goto extract
@@ -17,17 +23,17 @@ if not defined nodePath goto needNode
 "%nodePath%" -e "process.exit(Number(process.versions.node.split('.')[0]) >= 18 ? 0 : 1)"
 if errorlevel 1 goto needNode
 echo Choose your apps in the setup window.
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "%~dp0src\install-windows.ps1" -NodePath "%nodePath%"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "%~dp0src\install-windows.ps1" -NodePath "%nodePath%" %mode%
 if errorlevel 1 goto failed
 exit /b 0
 
 :needNode
-echo Install Node.js LTS ^(18+^) and run install.cmd again.
+echo Install Node.js LTS ^(18+^) and run %launcher% again.
 echo https://nodejs.org/
 goto finish
 
 :extract
-echo Extract the entire ZIP first, then run install.cmd in the extracted folder.
+echo Extract the entire ZIP first, then run %launcher% in the extracted folder.
 goto finish
 
 :failed

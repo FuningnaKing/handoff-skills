@@ -95,7 +95,7 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
     </svg>
     handoff-skills
   </div>
-  <nav aria-label="页内导航"><a href="#install">安装</a><a href="#demo">试一次</a><a href="#help">常见问题</a></nav>
+  <nav aria-label="页内导航"><a href="#install">安装</a><a href="#demo">试一次</a><a href="#uninstall">卸载</a><a href="#help">常见问题</a></nav>
 </header>
 <main>
   <div class="hero">
@@ -133,7 +133,7 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
           <p class="small">这条命令会安装到共享目录和已检测到的客户端。看到下面这行就装好了。</p>
           <div class="terminal">Installed /handoff &amp; /pickup (global)</div>
         </div>
-        <p class="small">安装时遇到问题？查看<a href="#help">常见问题</a>。</p>
+        <p class="small">想移除技能？查看<a href="#uninstall">卸载步骤</a>。安装遇到问题？查看<a href="#help">常见问题</a>。</p>
       </article>
     </div>
     <p class="hint"><strong>装好后，完全退出再打开 AI 客户端。</strong>选你平时写代码的项目文件夹。安装包可以关掉了。</p>
@@ -203,9 +203,22 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
       <p><b>③ 等能用 AI 时，在同一项目的新对话里补上目标。</b> 把「排查登录失败」换成自己的任务。用网页版时，先检查并附上 <code>rescue.md</code>。</p>
       <div class="line bubble"><span>请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。</span></div>
     </details>
+    <details id="uninstall">
+      <summary>怎么卸载技能？以前的交接单会丢吗？</summary>
+      <p><strong>交接单和历史都会保留。</strong>卸载器只移除所选位置里与安装包匹配的 <code>/handoff</code> 和 <code>/pickup</code>，不会卸载 AI 客户端，也不会动其他技能。</p>
+      <p><b>Windows</b>　双击本指南旁边的 <strong>uninstall.cmd</strong>，也可以在安装窗口右上角点「卸载技能」。</p>
+      <p>① 默认不勾选任何位置。只想从 Codex 移除，就只勾选「OpenAI Codex」，点「下一步」。</p>
+      <p>② 核对清单。选错了可以点「上一步」或「取消」。确定后，点红色的<strong>「确认卸载」</strong>。</p>
+      <p>③ 看到「卸载完成」后点「完成」，完全退出并重新打开相关客户端。</p>
+      <p><b>显示「已保护」？</b> 文件可能被改过、版本不同或无法检查。这个位置会保留，请先核对文件和安装包。</p>
+      <p><b>卸载后还能用？</b> 客户端可能也在读取「共享目录」。移除共享副本会影响所有使用它的客户端。</p>
+      <p><b>macOS / Linux</b>　在解压目录打开终端。先确认目录里有 <code>uninstall.cmd</code>。<strong>旧版（如 v0.1.1）会忽略卸载预览，直接删除文件。</strong> 使用新版时，以下命令可以预览 Codex 的卸载清单。</p>
+      <div class="line bubble"><code>node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run</code></div>
+      <p>按需把 <code>codex</code> 改成 <code>claude</code>、<code>antigravity</code>、<code>cursor</code>、<code>copilot</code> 或 <code>agents</code>（共享目录）。确认路径后，去掉末尾的 <code>--dry-run</code> 再运行一次，然后重启客户端。</p>
+    </details>
     <details>
-      <summary>找不到 install.cmd、窗口打不开，或提示 Extract the entire ZIP</summary>
-      <p>确认已经解压整个 ZIP。打开能同时看到 <code>bin</code>、<code>src</code>、<code>skills</code> 和本指南的文件夹，里面就有安装器（可能显示为 <code>install</code>）。</p>
+      <summary>找不到 install.cmd 或 uninstall.cmd，或提示 Extract the entire ZIP</summary>
+      <p>请先解压整个 ZIP。打开能同时看到 <code>bin</code>、<code>src</code>、<code>skills</code> 和本指南的文件夹。Windows 可能只显示 <code>install</code> 和 <code>uninstall</code>。旧版安装包没有卸载窗口。</p>
       <p>如果窗口打不开，可以在这个文件夹的地址栏输入 <code>cmd</code>，回车后执行下面的命令。它只安装到 Codex。需要其他位置时，把 <code>codex</code> 改为 <code>claude</code>、<code>antigravity</code>、<code>cursor</code>、<code>copilot</code> 或 <code>agents</code>（共享目录）。</p>
       <div class="line bubble"><code>node bin/handoff-skills.mjs install --global --targets codex --no-overwrite</code></div>
     </details>
@@ -239,9 +252,10 @@ function openLinkedAnswer() {
   if (answer instanceof HTMLDetailsElement) answer.open = true;
 }
 window.addEventListener('hashchange', openLinkedAnswer);
-document.querySelector('a[href="#rescue"]').addEventListener('click', () => {
-  document.getElementById('rescue').open = true;
-});
+for (const link of document.querySelectorAll('a[href^="#"]')) {
+  const answer = document.getElementById(link.hash.slice(1));
+  if (answer instanceof HTMLDetailsElement) link.addEventListener('click', () => { answer.open = true; });
+}
 openLinkedAnswer();
 
 const tabs = document.querySelector('.tablist');

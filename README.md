@@ -10,7 +10,7 @@ Start a new chat or switch coding agents without explaining your task all over a
 1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress and next steps to a file and gives you a link or path.
 2. **New chat, same project** → “Please continue from the handoff.” The next agent reads the file and checks for project changes. If you have several tasks, name the one you want.
 
-**[Download ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [Try it](#try-your-first-handoff) · [Chat unavailable?](#troubleshooting) · [中文新手指南](./README.zh-CN.md)
+**[Download ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [Try it](#try-your-first-handoff) · [Chat unavailable?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
 
 ## First install
 
@@ -126,10 +126,31 @@ For web chat, review and attach `rescue.md` and explain the task. If you see `Ca
 | No file path in the reply | In the original chat, ask “Please confirm the handoff was saved and give me its full path.” If it hasn’t been saved, try `/handoff demo`. |
 | New chat can’t find the note | Check the task name and project folder or give the agent the full file path. On a different computer, attach the reviewed note. |
 
+## Uninstall
+
+**Windows**
+
+1. Open the extracted folder and double-click **`uninstall.cmd`** (it may appear as `uninstall`). You can also open `install.cmd` and click **Uninstall skills** in the top right.
+2. Check the apps you want to remove the skills from and click **Next**. Nothing starts checked. For Codex alone, select only **OpenAI Codex**.
+3. Review the list and click the red **Uninstall** button. When you see **Uninstall complete**, click **Done** and restart the affected apps.
+
+Setup removes only copies of `/handoff` and `/pickup` that match the package in the selected locations. Your apps, other skills, project notes and history in `.handoff/` stay in place.
+
+- **Skills still available?** Your app may also read the shared folder. Removing the shared copy affects every app that uses it.
+- **Protected location?** Setup leaves it alone. Check for edits, version differences or unreadable files.
+
+**macOS / Linux or command line** — Open a terminal in the extracted folder. First check that it contains `uninstall.cmd`. Older versions such as v0.1.1 ignore `--dry-run` during uninstall and delete files immediately. To preview removal for Codex, run
+
+```bash
+node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run
+```
+
+Check the paths, then run the command again without `--dry-run` and restart the app. Keep `--targets` to limit removal to the selected apps. Omitting it includes every supported location. For a project installation, replace `--global` with `--dir "/path/to/project"`.
+
 ## More options
 
 - Windows setup uses only checked locations. Running `install --global` without `--targets` installs into your user’s `.agents/skills` and detected clients. `--no-overwrite` skips matching skills and stops on conflicts. **Omitting it overwrites matching files** so back up any edits before updating. Add `--dry-run` for a preview only.
-- Choose clients with `--targets claude,codex`. For one project, omit `--global` and add `--dir "/path/to/project"`. To remove a specific installation, back it up first, then run `node bin/handoff-skills.mjs uninstall --global --targets codex` from the extracted folder. This deletes the entire `handoff` and `pickup` directories at that location. Omitting `--targets` checks all locations.
+- Choose clients with `--targets claude,codex`. For one project, omit `--global` and add `--dir "/path/to/project"`.
 - Use a different name for each task. `/pickup` without a name selects a single task or offers a choice by name or number.
 - To enable the short commands below, run `npm link` (`npm.cmd link` on Windows) once in the extracted folder. Or replace `handoff-skills` with `node "/full/path/to/bin/handoff-skills.mjs"`. Run the commands that record, check or read a note **in your own project folder**.
 

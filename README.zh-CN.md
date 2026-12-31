@@ -10,7 +10,7 @@
 1. **现在的对话** → 说「**交接一下**」。AI 会把目标、进度和下一步写进一份交接单，发给你文件链接或路径。
 2. **同一个项目的新对话** → 说「**请按上次的交接单继续**」。新 AI 会读这份文件，先检查项目有没有变化。手头有多个任务时，告诉它要接哪一个。
 
-**[下载 ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [试一次交接](#试一次交接) · [来不及交接怎么办](#常见问题) · [English](./README.md)
+**[下载 ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** · [试一次交接](#试一次交接) · [来不及交接怎么办](#常见问题) · [卸载技能](#卸载技能) · [English](./README.md)
 
 ## 第一次安装
 
@@ -120,10 +120,31 @@ node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
 | AI 没发文件路径 | 在原对话里说「请确认交接单已保存，发我完整文件路径」。如果还没保存，试试上面的 `/handoff demo`。 |
 | 新对话找不到交接单 | 确认打开了同一个项目，任务名一致。也可以把文件路径发给它。若换了电脑，请直接附上检查过的交接单。 |
 
+## 卸载技能
+
+**Windows**
+
+1. 打开解压后的文件夹，双击 **`uninstall.cmd`**（可能显示为 `uninstall`）。也可以打开 `install.cmd`，点右上角「卸载技能」。
+2. 勾选要移除技能的客户端，点「下一步」。默认不勾选任何位置。只想从 Codex 卸载，就只勾选「OpenAI Codex」。
+3. 核对清单，点红色的「确认卸载」。看到「卸载完成」后点「完成」，完全退出并重新打开相关客户端。
+
+只移除所选位置里与安装包匹配的 `/handoff` 和 `/pickup`。AI 客户端、其他技能和项目里的 `.handoff/` 交接单及历史都会保留。
+
+- **卸载后还能用？** 客户端也可能从「共享目录」读取技能。卸载共享副本会影响所有使用它的客户端。
+- **显示「已保护」？** 文件可能有改动、版本不同或无法检查。卸载器会保留该位置，请先核对文件和安装包。
+
+**macOS / Linux 或使用命令行**　在解压目录打开终端。请先确认目录里有 `uninstall.cmd`，旧版（如 v0.1.1）会忽略卸载的 `--dry-run`，直接删除文件。下面以 Codex 为例，先预览清单。
+
+```bash
+node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run
+```
+
+确认路径后，去掉末尾的 `--dry-run` 再运行一次，然后重启客户端。请保留 `--targets`，省略它会处理所有支持的位置。只卸载某个项目里的技能时，把 `--global` 换成 `--dir "项目路径"`。
+
 ## 进阶用法
 
 - Windows 安装窗口仅处理勾选的位置。终端命令 `install --global` 未指定 `--targets` 时会安装到当前用户的 `.agents/skills` 和已检测到的客户端目录。`--no-overwrite` 跳过相同版本，遇到不同版本会停止。**去掉此参数会覆盖同名文件**，更新前先备份。加 `--dry-run` 只预览位置。
-- 指定客户端可加 `--targets claude,codex`。只给一个项目安装时，去掉 `--global` 并加 `--dir "项目路径"`。要卸载某个位置，先备份，再从解压目录运行 `node bin/handoff-skills.mjs uninstall --global --targets codex`。它会删除该位置整个 `handoff` 和 `pickup` 目录，省略 `--targets` 会检查所有位置。
+- 指定客户端可加 `--targets claude,codex`。只给一个项目安装时，去掉 `--global` 并加 `--dir "项目路径"`。
 - 多个任务请用不同的名字。`/pickup` 不带名字时，单个任务会自动选中，有多个时可按名称或编号选择。
 - 下方短命令需要在解压目录运行一次 `npm link`（Windows 用 `npm.cmd link`）。也可将 `handoff-skills` 替换为 `node "解压目录的完整路径/bin/handoff-skills.mjs"`。**在要交接的项目目录里**运行记录、检查和读取命令。
 

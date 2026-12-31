@@ -71,6 +71,12 @@
               </Trigger>
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#F1F6FF"/></Trigger>
               <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="#285BDB"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Cursor" Value="Arrow"/>
+                <Setter Property="Foreground" Value="#64748B"/>
+                <Setter TargetName="Box" Property="Background" Value="#EDF1F6"/>
+                <Setter TargetName="Box" Property="BorderBrush" Value="#D6DFE9"/>
+              </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -82,6 +88,9 @@
       <DockPanel>
         <Button x:Name="Install" TabIndex="4" DockPanel.Dock="Right" MinWidth="108" IsEnabled="False" FontWeight="SemiBold"
                 Background="#285BDB" BorderBrush="#285BDB" Foreground="White"/>
+        <!-- Keep confirmation away from the Next button to prevent accidental double clicks. -->
+        <Button x:Name="Confirm" TabIndex="5" DockPanel.Dock="Right" Margin="0,0,10,0" Visibility="Collapsed"
+                FontWeight="SemiBold" Background="#B4232C" BorderBrush="#B4232C" Foreground="White"/>
         <Button x:Name="Cancel" TabIndex="3" DockPanel.Dock="Right" MinWidth="82" Margin="0,0,10,0" IsCancel="True"/>
         <TextBlock x:Name="Count" VerticalAlignment="Center" Foreground="#465972"/>
       </DockPanel>
@@ -89,6 +98,7 @@
     <ScrollViewer x:Name="Body" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
       <StackPanel Margin="28,24,28,20">
         <DockPanel>
+          <Button x:Name="SwitchMode" DockPanel.Dock="Right" Style="{StaticResource Link}" VerticalAlignment="Top"/>
           <Border Width="46" Height="46" CornerRadius="12" Background="#285BDB" Margin="0,0,15,0">
             <Path Data="M 0,5 H 24 L 19,0 M 24,15 H 0 L 5,20" Stroke="White" StrokeThickness="2.4"
                   StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
@@ -110,10 +120,17 @@
             <StackPanel x:Name="Targets"/>
           </Border>
           <TextBlock x:Name="Hint" Foreground="#52657F" FontSize="13" TextWrapping="Wrap" LineHeight="21" Margin="0,13,0,0"/>
-          <Border x:Name="Alert" Background="#FFF1EE" CornerRadius="7" Margin="0,12,0,0" Padding="12" Visibility="Collapsed">
-            <TextBlock x:Name="Problem" TextWrapping="Wrap" Foreground="#A32C19" AutomationProperties.LiveSetting="Assertive"/>
-          </Border>
         </StackPanel>
+        <StackPanel x:Name="Review" Visibility="Collapsed" Margin="0,16,0,0">
+          <Border Background="#F6F8FC" CornerRadius="9" Padding="16,12">
+            <TextBlock x:Name="Summary" FontWeight="SemiBold" TextWrapping="Wrap" LineHeight="24"/>
+          </Border>
+          <TextBlock x:Name="SharedWarning" Foreground="#914708" TextWrapping="Wrap" Margin="0,12,0,0" LineHeight="21"/>
+          <TextBlock x:Name="Keep" Foreground="#465972" TextWrapping="Wrap" Margin="0,12,0,0" LineHeight="21"/>
+        </StackPanel>
+        <Border x:Name="Alert" Background="#FFF1EE" CornerRadius="7" Margin="0,12,0,0" Padding="12" Visibility="Collapsed">
+          <TextBlock x:Name="Problem" TextWrapping="Wrap" Foreground="#A32C19" AutomationProperties.LiveSetting="Assertive"/>
+        </Border>
         <Border x:Name="Guide" Visibility="Collapsed" Background="#F1F6FF" CornerRadius="9" Padding="18" Margin="0,18,0,5">
           <StackPanel>
             <TextBlock x:Name="First" TextWrapping="Wrap"/>

@@ -1,2 +1,3 @@
 # Keep CRLF in GitHub source ZIPs as well as local Windows checkouts.
 install.cmd -text whitespace=cr-at-eol
+uninstall.cmd -text whitespace=cr-at-eol

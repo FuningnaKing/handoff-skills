@@ -19,7 +19,8 @@ import {
 
 function parseArgs(argv) {
   const positional = [];
-  const flags = {};
+  const flags = Object.create(null);
+  const flagNames = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok === '--') {
@@ -28,6 +29,7 @@ function parseArgs(argv) {
     }
     if (tok.startsWith('--')) {
       const eq = tok.indexOf('=');
+      flagNames.push(tok.slice(2, eq === -1 ? undefined : eq));
       if (eq !== -1) {
         flags[tok.slice(2, eq)] = tok.slice(eq + 1);
       } else {
@@ -45,6 +47,7 @@ function parseArgs(argv) {
       }
     } else if (tok.startsWith('-') && tok.length === 2) {
       const key = tok.slice(1);
+      flagNames.push(key);
       const next = argv[i + 1];
       if (next && !next.startsWith('-')) {
         flags[key] = next;
@@ -56,7 +59,31 @@ function parseArgs(argv) {
       positional.push(tok);
     }
   }
-  return { positional, flags };
+  return { positional, flags, flagNames };
+}
+
+// A typo or missing value must not expand an uninstall to all locations.
+function uninstallTargets({ flags, positional, flagNames }) {
+  if (positional.length) throw new Error('Use --targets to select apps for removal.');
+  const seen = new Set();
+  const aliases = new Map([['t', 'targets'], ['target', 'targets'], ['g', 'global']]);
+  for (const key of flagNames) {
+    const name = aliases.get(key) || key;
+    if (seen.has(name)) throw new Error(`Repeated option: --${name}`);
+    seen.add(name);
+    const value = flags[key];
+    if (['global', 'dry-run', 'json'].includes(name)) {
+      if (value !== true && value !== 'true' && !(name === 'json' && value === 'false')) {
+        throw new Error(`Invalid value for --${name}`);
+      }
+    } else if (['targets', 'dir', 'expect'].includes(name)) {
+      if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing value for --${name}`);
+    } else {
+      throw new Error(`Unknown uninstall option: --${key}`);
+    }
+  }
+  if (seen.has('global') && seen.has('dir')) throw new Error('Use either --global or --dir for removal.');
+  return strFlag(flags, 'targets', 'target', 't')?.split(',');
 }
 
 function strFlag(flags, ...keys) {
@@ -96,10 +123,11 @@ Quick Usage:
   handoff-skills copy [slot] [--plain]         Copy redacted Markdown or chat text to the OS clipboard
   handoff-skills done [slot]                   Archive a finished slot into .handoff/history/
   handoff-skills doctor                        Inspect detected agents & skill installations
-  handoff-skills uninstall [--global]          Remove installed skills
+  handoff-skills uninstall [--global] [--targets codex,claude] [--dry-run]
+                                              Remove matching skills (all locations if omitted)
 
 Common Options:
-  --dry-run                                   Preview installation destinations without writing
+  --dry-run                                   Preview installation or removal without writing
   --no-overwrite                              Skip identical skills and stop on conflicts (install)
   --dir <path>                                Target workspace directory (default: cwd)
   --title <text>                              Human-readable handoff title
@@ -173,19 +201,27 @@ function main() {
 
     case 'uninstall': {
       const scope = boolFlag(args.flags, 'global', 'g') ? 'global' : 'local';
-      const targetStr = strFlag(args.flags, 'targets', 'target', 't');
-      const targets = targetStr ? targetStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
-      const res = uninstallSkills({ scope, targets, projectDir: cwd });
+      let res;
+      try {
+        res = uninstallSkills({
+          scope, targets: uninstallTargets(args), projectDir: cwd, dryRun: boolFlag(args.flags, 'dry-run'),
+          expected: strFlag(args.flags, 'expect'),
+        });
+      } catch (err) {
+        if (jsonOut) console.log(JSON.stringify({ ok: false, error: err.message }));
+        else console.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
         return;
       }
-      if (res.removed.length === 0) {
-        console.log(`No ${scope} handoff-skills skills found to remove.`);
-      } else {
-        for (const r of res.removed) {
-          console.log(`  Removed [${r.target}/${r.skill}] ${r.path}`);
-        }
+      if (res.dryRun) console.log(`Preview only (${scope}). No files changed.`);
+      const entries = res.dryRun ? res.planned : res.removed;
+      if (!entries.length) console.log(`No ${scope} skills found to remove.`);
+      for (const r of entries) {
+        console.log(`  ${res.dryRun ? 'Would remove' : 'Removed'} [${r.target}/${r.skill}] ${r.path}`);
       }
       return;
     }

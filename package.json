@@ -1,6 +1,6 @@
 {
   "name": "handoff-skills",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency cross-agent /handoff and /pickup skill + CLI. Seamlessly transfer session state, dead ends, verified git snapshots, secret redaction, and drift checks across Claude Code, Codex, Cursor, Antigravity, Copilot, OpenCode, and web AI chats.",
   "type": "module",
   "license": "MIT",
@@ -32,6 +32,7 @@
   "files": [
     "START-HERE.html",
     "install.cmd",
+    "uninstall.cmd",
     "bin/",
     "src/",
     "skills/",

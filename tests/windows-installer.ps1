@@ -1,7 +1,7 @@
 ﻿# Used only in a temporary copy of the ZIP layout by handoff.test.mjs.
-param([Parameter(Mandatory)][string]$NodePath)
+param([Parameter(Mandatory)][string]$NodePath, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'actual-installer.ps1') -NodePath $NodePath
+. (Join-Path $PSScriptRoot 'actual-installer.ps1') -NodePath $NodePath -Uninstall:$Uninstall
 
 function Click($button) {
     $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
@@ -22,6 +22,67 @@ foreach ($option in $boxes) {
 if ($choices.Count -ne 6) { throw 'Expected all supported locations' }
 
 switch ($env:HANDOFF_TEST_ACTION) {
+    'empty' {
+        Check-Selection ''
+        if (!$Uninstall -or $ui.Detected.IsEnabled -or ($boxes | Where-Object IsEnabled)) { throw 'Expected empty uninstall view' }
+        Click $ui.Install
+        if ($ui.Review.Visibility -eq 'Visible') { throw 'Empty selection reached confirmation' }
+        Click $ui.Cancel
+        return
+    }
+    'switch' {
+        Click $ui.SwitchMode
+        Check-Selection ''
+        if ($choices.codex.IsEnabled) { throw 'Modified files must be protected' }
+        Click $ui.Detected
+        Check-Selection 'claude,cursor,agents'
+        Click $ui.Clear
+        Check-Selection ''
+        Click $ui.SwitchMode
+        Check-Selection 'claude,codex,cursor'
+        Click $ui.SwitchMode
+        Check-Selection ''
+        $choices.claude.IsChecked = $true
+        Click $ui.Install
+        if ($ui.Review.Visibility -ne 'Visible') { throw 'Missing review before removal' }
+        Click $ui.Cancel
+        return
+    }
+    'changed' {
+        $choices.claude.IsChecked = $true
+        Click $ui.Install
+        if (!$ui.Summary.Text.Contains('/handoff') -or $ui.Summary.Text.Contains('/pickup')) { throw 'Incorrect partial review' }
+        [void](Invoke-HandoffCli 'install --global --no-overwrite --targets claude')
+        Click $ui.Confirm
+        if ($state.Done -or $ui.Alert.Visibility -ne 'Visible') { throw 'Removed skills outside the review' }
+        Click $ui.Cancel
+        return
+    }
+    { $_ -in 'remove-one','remove-rest' } {
+        Check-Selection ''
+        if (!$Uninstall -or $choices.codex.IsEnabled -or $choices.copilot.IsEnabled) { throw 'Unsafe selection enabled' }
+        if ($_ -eq 'remove-one') {
+            $choices.claude.IsChecked = $true
+            Check-Selection 'claude'
+        } else {
+            Click $ui.Detected
+            Check-Selection 'cursor,agents'
+        }
+        Click $ui.Install
+        if ($ui.Review.Visibility -ne 'Visible' -or $ui.Picker.Visibility -eq 'Visible') { throw 'Missing review' }
+        if (($ui.SharedWarning.Visibility -eq 'Visible') -ne [bool]$choices.agents.IsChecked) { throw 'Incorrect shared folder warning' }
+        foreach ($option in ($boxes | Where-Object IsChecked)) {
+            if (!$ui.Summary.Text.Contains($option.DataContext.Name)) { throw 'Missing app name in review' }
+            if (!(Test-Path -LiteralPath (Join-Path $option.ToolTip 'pickup\SKILL.md'))) { throw 'Removed before confirmation' }
+        }
+        Click $ui.Install
+        if ($ui.Picker.Visibility -ne 'Visible') { throw 'Expected back to selection' }
+        Click $ui.Install
+        Click $ui.Confirm
+        if ($ui.Heading.Text -ne (Localize '卸载完成' 'Uninstall complete')) { throw "Uninstall failed: $($ui.Problem.Text)" }
+        Click $ui.Install
+        return
+    }
     'cancel' {
         Check-Selection ''
         if ($ui.Detected.IsEnabled) { throw 'Expected manual selection when no clients are found' }
