@@ -39,7 +39,7 @@ switch ($env:HANDOFF_TEST_ACTION) {
         Click $ui.Clear
         Check-Selection ''
         Click $ui.SwitchMode
-        Check-Selection 'claude,codex,cursor'
+        Check-Selection 'claude,cursor'
         Click $ui.SwitchMode
         Check-Selection ''
         $choices.codex.IsChecked = $true
@@ -56,6 +56,38 @@ switch ($env:HANDOFF_TEST_ACTION) {
         [void](Invoke-HandoffCli 'install --global --no-overwrite --targets claude')
         Click $ui.Confirm
         if ($state.Done -or $ui.Alert.Visibility -ne 'Visible') { throw 'Removed skills outside the review' }
+        Check-Selection ''
+        if ($state.Expected -or $state.Reviewed.Count -or $ui.Review.Visibility -eq 'Visible') { throw 'Stale review' }
+        if ($choices.claude.DataContext.Badge.Contains((Localize '残留' 'Partial'))) { throw 'Stale location status' }
+        Click $ui.Confirm
+        if ($state.Done) { throw 'Reused invalid confirmation' }
+        Click $ui.Cancel
+        return
+    }
+    { $_ -in 'locked','refresh-failed' } {
+        $choices.claude.IsChecked = $true
+        $choices.codex.IsChecked = $true
+        Click $ui.Install
+        $file = Join-Path $choices.codex.ToolTip 'pickup\scripts\handoff.mjs'
+        $lock = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+        if ($_ -eq 'refresh-failed') {
+            $originalCli = ${function:Invoke-HandoffCli}
+            function Invoke-HandoffCli([string]$Arguments) {
+                if ($Arguments -eq 'doctor') { throw 'Simulated refresh failure' }
+                & $originalCli $Arguments
+            }
+        }
+        try { Click $ui.Confirm } finally { $lock.Dispose() }
+        if ($state.Done -or $ui.Alert.Visibility -ne 'Visible' -or $state.Expected -or $state.Reviewed.Count) { throw 'Expected failed removal with reset review' }
+        Check-Selection ''
+        if ($env:HANDOFF_TEST_ACTION -eq 'locked') {
+            if (!$choices.claude.IsEnabled -or !$choices.codex.IsEnabled) { throw 'Rollback not reflected' }
+            $choices.claude.IsChecked = $true
+            Click $ui.Install
+            if ($ui.Review.Visibility -ne 'Visible' -or !$ui.Confirm.IsEnabled) { throw 'Cannot retry' }
+        } elseif ($ui.SwitchMode.IsEnabled -or $ui.Confirm.IsEnabled -or $ui.Targets.IsEnabled) {
+            throw 'Failed refresh allowed stale operations'
+        }
         Click $ui.Cancel
         return
     }
@@ -106,28 +138,48 @@ switch ($env:HANDOFF_TEST_ACTION) {
     }
     'multiple' {
         Check-Selection 'claude,codex'
-        if ($choices.codex.DataContext.Badge -ne (Localize '技能已安装' 'Skills installed')) { throw 'Missing installed status' }
+        if (!$ui.Package.Text.Contains($state.Report[0].packageVersion)) { throw 'Missing package version' }
+        if (!$choices.codex.DataContext.Badge.Contains($state.Report[0].packageVersion)) { throw 'Missing installed version' }
+        if (!$ui.Backup.IsChecked) { throw 'Backups must default to enabled' }
         $choices.claude.IsChecked = $false
         $choices.cursor.IsChecked = $true
         $choices.agents.IsChecked = $true
         Check-Selection 'codex,cursor,agents'
     }
-    'retry' {
+    'edit-after-open' {
         Check-Selection 'claude,codex,cursor'
+        $path = Join-Path $choices.codex.ToolTip 'pickup\SKILL.md'
+        [IO.File]::WriteAllText($path, 'edited while open')
         Click $ui.Install
-        $conflict = Join-Path $env:HANDOFF_TEST_HOME '.codex\skills\pickup'
-        if ($ui.Alert.Visibility -ne 'Visible' -or !$ui.Problem.Text.Contains($conflict)) {
-            throw "Expected conflict at $conflict, got: $($ui.Problem.Text)"
-        }
-        if (Test-Path -LiteralPath (Join-Path $env:HANDOFF_TEST_HOME '.claude\skills')) { throw 'Partial install' }
-        $choices.codex.IsChecked = $false
+        if ($state.Done -or $ui.Alert.Visibility -ne 'Visible') { throw 'Changed files must be reviewed' }
+        if ($choices.codex.IsChecked -or $choices.codex.DataContext.Action -ne 'overwrite') { throw 'Stale install status' }
+        Click $ui.Cancel
+        return
+    }
+    'repair' {
+        Click $ui.Clear
+        $choices.codex.IsChecked = $true
+        if ($ui.Install.Content -ne (Localize '修复' 'Repair') -or $ui.Backup.IsEnabled) { throw 'Incorrect repair action' }
+    }
+    { $_ -in 'overwrite','no-backup' } {
         Check-Selection 'claude,cursor'
-        if ($ui.Alert.Visibility -eq 'Visible') { throw 'Error was not cleared' }
+        Click $ui.Detected
+        Check-Selection 'claude,cursor'
+        $choices.codex.IsChecked = $true
+        if (!$ui.Install.Content.Contains((Localize '覆盖' 'Overwrite'))) { throw 'Expected overwrite warning' }
+        if (!$ui.Backup.IsChecked -or !$ui.Backup.IsEnabled) { throw 'Missing backup option' }
+        if ($_ -eq 'no-backup') { $ui.Backup.IsChecked = $false }
     }
     default { throw 'Missing installer test action' }
 }
 
 Click $ui.Install
+if ($env:HANDOFF_TEST_ACTION -eq 'no-backup' -and $ui.BackupInfo.Visibility -eq 'Visible') {
+    throw 'Unexpected backup'
+}
+if ($env:HANDOFF_TEST_ACTION -eq 'overwrite' -and !$ui.BackupPath.Text.Contains('.handoff-skills-backups')) {
+    throw "Backup path missing: $($ui.Problem.Text)"
+}
 if ($ui.Guide.Visibility -ne 'Visible' -or $ui.Picker.Visibility -ne 'Collapsed') {
     throw "Expected the completion guide, got: $($ui.Problem.Text)"
 }

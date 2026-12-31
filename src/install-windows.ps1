@@ -45,25 +45,57 @@ $window.Title = Localize '安装 handoff-skills' 'Install handoff-skills'
 $ui = @{}
 foreach ($name in 'Heading','Description','Section','Targets','Detected','Clear','Count','Hint','Cancel','Install',
                   'Alert','Problem','Picker','Body','Guide','First','Next','SwitchMode','Review','Summary',
-                  'Confirm','SharedWarning','Keep') {
+                  'Confirm','SharedWarning','Keep','Package','Backup','BackupInfo','BackupLabel','BackupPath') {
     $ui[$name] = $window.FindName($name)
 }
 $state = @{ Removing = [bool]$Uninstall; Done = $false; Reviewed = @() }
+$ui.Backup.Content = Localize '更新或覆盖前自动备份原文件' 'Back up original files before updating or overwriting'
+$ui.BackupLabel.Text = Localize '原文件已备份到以下位置' 'Original files saved to'
 $ui.Clear.Content = Localize '清空' 'Clear'
 $ui.Cancel.Content = Localize '取消' 'Cancel'
 $ui.Confirm.Content = Localize '确认卸载' 'Uninstall'
 $ui.Keep.Text = Localize 'AI 客户端、其他技能和项目里的交接单都会保留。' 'Your apps, other skills and project notes will stay in place.'
 
 function Update-Selection {
-    $count = @($boxes | Where-Object { $_.IsEnabled -and $_.IsChecked }).Count
+    if ($state.Blocked) { return }
+    $selected = @($boxes | Where-Object { $_.IsEnabled -and $_.IsChecked })
+    $count = $selected.Count
     $ui.Count.Text = Localize "已选择 $count 项" "$count selected"
     $ui.Install.IsEnabled = $count -gt 0
+    if (!$state.Removing) {
+        $actions = @($selected | ForEach-Object { $_.DataContext.Action })
+        $ui.Backup.IsEnabled = $selected.DataContext.WillBackup -contains $true
+        if ($actions -contains 'overwrite') {
+            $ui.Install.Content = Localize '确认覆盖' 'Overwrite'
+        } elseif ($actions -contains 'update') {
+            $ui.Install.Content = Localize '安装并更新' 'Install and update'
+            if ($actions -notcontains 'install') { $ui.Install.Content = Localize '更新' 'Update' }
+        } elseif ($actions -contains 'repair') {
+            $ui.Install.Content = Localize '修复' 'Repair'
+            if ($actions -contains 'install' -or $actions -contains 'reinstall') {
+                $ui.Install.Content = Localize '安装并修复' 'Install and repair'
+            }
+        } elseif ($actions -contains 'reinstall') {
+            $ui.Install.Content = Localize '安装并重装' 'Install and reinstall'
+            if ($actions -notcontains 'install') { $ui.Install.Content = Localize '重新安装' 'Reinstall' }
+        } else {
+            $ui.Install.Content = Localize '安装' 'Install'
+        }
+    }
     $ui.Alert.Visibility = 'Collapsed'
 }
 
 $boxes = @()
+function Refresh-Report {
+    $items = @(Invoke-HandoffCli 'doctor')
+    if (!$items.Count -or ($boxes.Count -and ($boxes.Tag | Where-Object { $_ -notin $items.target }))) {
+        throw (Localize '安装信息不完整。' 'Incomplete installation report.')
+    }
+    $state.Report = $items
+    $ui.Package.Text = "handoff-skills v$($items[0].packageVersion)"
+}
 try {
-    $report = @(Invoke-HandoffCli 'doctor')
+    Refresh-Report
 } catch {
     if ($MyInvocation.InvocationName -eq '.') { throw }
     [void][Windows.MessageBox]::Show($_.Exception.Message, $window.Title, 'OK', 'Error')
@@ -90,8 +122,19 @@ function Set-LocationRow($box, $item) {
             $ink = '#914708'
             $tint = '#FFF2DA'
         }
-    } elseif ($item.globalInstalled) {
-        $badge = Localize '技能已安装' 'Skills installed'
+    } elseif ($item.globalAction -eq 'protected') {
+        $box.IsEnabled = $false
+        $badge = Localize '无法写入' 'Unavailable'
+        $ink = '#914708'
+        $tint = '#FFF2DA'
+    } elseif ($item.globalAction -eq 'overwrite') {
+        $badge = Localize '覆盖' 'Overwrite'
+        $ink = '#914708'
+        $tint = '#FFF2DA'
+    } elseif ($item.globalAction -in 'update','reinstall','repair') {
+        $badge = Localize '可更新' 'Update'
+        if ($item.globalAction -eq 'repair') { $badge = Localize '可修复' 'Repair' }
+        if ($item.globalAction -eq 'reinstall') { $badge = Localize '可重装' 'Reinstall' }
         $ink = '#2456B7'
         $tint = '#EAF1FF'
     } elseif ($shared) {
@@ -103,6 +146,11 @@ function Set-LocationRow($box, $item) {
     } else {
         $badge = Localize '未检测到' 'Not detected'
     }
+    if ($item.globalVersion) {
+        $badge = "v$($item.globalVersion) · $badge"
+    } elseif ($item.globalUninstall -in 'ready','partial') {
+        $badge = (Localize '版本未知' 'Unknown') + " · $badge"
+    }
     $box.ToolTip = $item.globalDir
     $box.DataContext = [PSCustomObject]@{
         Name = $title
@@ -110,14 +158,17 @@ function Set-LocationRow($box, $item) {
         Badge = $badge
         Ink = $ink
         Tint = $tint
-        Suggested = !$shared -and $item.detectedGlobal
+        Suggested = !$shared -and $item.detectedGlobal -and $item.globalAction -in 'install','update','reinstall'
+        Action = $item.globalAction
+        WillBackup = $item.globalWillBackup
+        Snapshot = $item.globalSnapshot
     }
     [Windows.Automation.AutomationProperties]::SetName($box, "$title, $badge, $($item.globalDir)")
     $box.IsChecked = !$state.Removing -and $box.DataContext.Suggested
 }
 
 # Reuse the controls when switching modes. Put the shared location last.
-foreach ($item in @($report | Where-Object target -ne 'agents') + @($report | Where-Object target -eq 'agents')) {
+foreach ($item in @($state.Report | Where-Object target -ne 'agents') + @($state.Report | Where-Object target -eq 'agents')) {
     $box = New-Object Windows.Controls.CheckBox
     $box.Tag = $item.target
     [Windows.Controls.ToolTipService]::SetShowOnDisabled($box, $true)
@@ -128,6 +179,7 @@ foreach ($item in @($report | Where-Object target -ne 'agents') + @($report | Wh
 }
 
 function Show-Picker([switch]$KeepSelection) {
+    if ($state.Blocked) { return }
     $state.Reviewed = @()
     $state.Expected = ''
     $ui.Review.Visibility = 'Collapsed'
@@ -136,10 +188,11 @@ function Show-Picker([switch]$KeepSelection) {
     $ui.Picker.Visibility = 'Visible'
     if (!$KeepSelection) {
         foreach ($option in $boxes) {
-            Set-LocationRow $option ($report | Where-Object target -eq $option.Tag)
+            Set-LocationRow $option ($state.Report | Where-Object target -eq $option.Tag)
         }
     }
     if ($state.Removing) {
+        $ui.Backup.Visibility = 'Collapsed'
         $window.Title = Localize '卸载 handoff-skills' 'Uninstall handoff-skills'
         $ui.Heading.Text = Localize '选择从哪里卸载技能' 'Choose where to uninstall'
         $ui.SwitchMode.Content = Localize '切换到安装' 'Install instead'
@@ -151,23 +204,20 @@ function Show-Picker([switch]$KeepSelection) {
             $ui.Description.Text = Localize '当前用户下没有可直接卸载的技能。' 'No skills are available to uninstall for this user.'
         }
         $ui.Hint.Text = Localize '下一步可以核对清单。共享目录可能被多个客户端使用。' 'Review your choices before removal. Several apps may use the shared folder.'
-        if ($report.globalUninstall -contains 'protected') {
+        if ($state.Report.globalUninstall -contains 'protected') {
             $ui.Hint.Text = Localize '「已保护」表示路径包含链接、挂载点、特殊文件或无法检查。请检查路径和访问权限。' 'Protected locations contain links, mount points or special files, or could not be checked. Check paths and permissions.'
         }
         $ui.Install.Content = Localize '下一步' 'Next'
     } else {
+        $ui.Backup.Visibility = 'Visible'
         $window.Title = Localize '安装 handoff-skills' 'Install handoff-skills'
         $ui.Heading.Text = Localize '选择使用技能的 AI 客户端' 'Choose your AI apps'
         $ui.SwitchMode.Content = Localize '卸载技能' 'Uninstall skills'
         $ui.Section.Text = Localize '安装位置' 'Install locations'
-        $ui.Detected.Content = Localize '勾选已检测项' 'Select detected'
+        $ui.Detected.Content = Localize '勾选推荐项' 'Select suggested'
         $ui.Detected.IsEnabled = $boxes.DataContext.Suggested -contains $true
-        $ui.Description.Text = Localize '为选中的客户端添加 /handoff 和 /pickup，换个对话也能接着做。' 'Add /handoff and /pickup to continue your work in a new chat.'
-        if (!$ui.Detected.IsEnabled) {
-            $ui.Description.Text = Localize '没有检测到客户端。请手动勾选你使用的客户端，添加 /handoff 和 /pickup。' 'No apps detected. Select the apps you use to add /handoff and /pickup.'
-        }
-        $ui.Hint.Text = Localize '只安装到勾选的位置。取消勾选不会卸载已有技能。' 'Only checked locations will be used. Unchecking never uninstalls skills.'
-        $ui.Install.Content = Localize '安装' 'Install'
+        $ui.Description.Text = Localize '勾选要安装或更新 /handoff 和 /pickup 的位置。旧版可直接更新，无需卸载。' 'Choose where to install or update /handoff and /pickup. You can update in place.'
+        $ui.Hint.Text = Localize '只替换技能自带的文件，保留自己添加的文件。改过的版本和共享目录需手动勾选。' 'Only bundled files are replaced. Extra files stay in place. Select edited copies and shared folders manually.'
     }
     Update-Selection
     $ui.Body.ScrollToTop()
@@ -178,7 +228,7 @@ function Show-Review($selected) {
     $preview = Invoke-HandoffCli "uninstall --global --dry-run --targets $targets"
     $lines = foreach ($option in $selected) {
         $entries = @($preview.planned | Where-Object target -eq $option.Tag)
-        if (!$entries.Count) { throw (Localize '安装位置已变化，请重新打开卸载器。' 'The installation changed. Reopen setup.') }
+        if (!$entries.Count) { throw (Localize '安装位置已变化，请重新选择。' 'The installation changed. Review the locations again.') }
         $option.DataContext.Name + '   /' + ($entries.skill -join '   /')
     }
     $state.Reviewed = $selected
@@ -199,7 +249,7 @@ function Show-Review($selected) {
     $ui.Body.ScrollToTop()
 }
 
-function Complete-Setup($selected) {
+function Complete-Setup($selected, $result) {
     $state.Done = $true
     $ui.Description.Text = (($selected | ForEach-Object { $_.DataContext.Name }) -join ', ') + [Environment]::NewLine
     if ($state.Removing) {
@@ -212,6 +262,10 @@ function Complete-Setup($selected) {
         $ui.Description.Text += Localize '完全退出并重新打开客户端，然后打开你的项目。' 'Restart your apps and open your project.'
         $ui.First.Text = Localize '1. 在原对话里发送，保存当前进度' '1. Save your progress in the current chat'
         $ui.Next.Text = Localize '2. 在同一个项目里新开对话，发送' '2. Start a new chat in the same project and send'
+        if ($result.backupDir) {
+            $ui.BackupPath.Text = $result.backupDir
+            $ui.BackupInfo.Visibility = 'Visible'
+        }
         $ui.Guide.Visibility = 'Visible'
     }
     foreach ($key in 'Picker','Review','Cancel','Confirm','SwitchMode') { $ui[$key].Visibility = 'Collapsed' }
@@ -230,6 +284,7 @@ $ui.Clear.Add_Click({ foreach ($box in $boxes) { $box.IsChecked = $false } })
 $ui.Cancel.Add_Click({ $window.Close() })
 
 function Invoke-Setup([switch]$ConfirmRemoval) {
+    if ($state.Blocked) { return }
     if ($state.Done) { $window.Close(); return }
     if ($ConfirmRemoval) {
         if (!$state.Removing -or $ui.Review.Visibility -ne 'Visible') { return }
@@ -252,32 +307,50 @@ function Invoke-Setup([switch]$ConfirmRemoval) {
             $result = Invoke-HandoffCli "uninstall --global --targets $targets --expect $($state.Expected)"
             $removed = ($result.removed | ForEach-Object { $_.target + '/' + $_.skill }) -join ','
             if ($removed -ne $state.Expected) {
-                throw (Localize '安装位置已变化，请重新打开卸载器检查。' 'Locations changed. Reopen setup to check them.')
+                throw (Localize '安装位置已变化，请重新核对。' 'Locations changed. Review the list again.')
             }
         } else {
-            $result = Invoke-HandoffCli "install --global --no-overwrite --targets $targets"
+            $expected = ($selected | ForEach-Object { $_.DataContext.Snapshot }) -join ','
+            $arguments = "install --global --targets $targets --expect $expected"
+            if (!$ui.Backup.IsChecked) { $arguments += ' --no-backup' }
+            $result = Invoke-HandoffCli $arguments
             if (($result.installed.target -join ',') -ne $targets) { throw 'Unexpected installation result.' }
         }
-        Complete-Setup $selected
+        Complete-Setup $selected $result
     } catch {
         $message = $_.Exception.Message
-        if ($message -match '^Existing skill differs: ([^\r\n]+)') {
-            $path = $Matches[1]
-            $message = (Localize '已有不同版本，未写入任何文件。请取消勾选对应位置，或将下列文件夹移到别处备份后重试。' 'A different version exists. Nothing was written. Uncheck this location or move this folder to a backup location and retry.') +
-                [Environment]::NewLine + $path
+        if ($message -like 'Installation changed*') {
+            $message = (Localize '安装位置有变化，请重新核对版本。' 'Review the changed installation before retrying.') + [Environment]::NewLine + $message
         } elseif ($message -like 'Uninstall list changed.*') {
-            $message = Localize '卸载清单有变化，未删除任何文件。请点「上一步」重新核对。' 'Nothing was removed. Click Back and review the updated list.'
+            $message = Localize '卸载清单有变化，未删除任何文件。请重新核对。' 'Nothing was removed. Review the updated list.'
         } elseif ($message -match '^Protected skill: ([^\r\n]+)') {
-            $path = $Matches[1]
-            $message = (Localize '无法安全检查下列目录，已停止卸载。请检查链接、挂载点、特殊文件和访问权限。' 'Uninstall stopped. Check the following folder for links, mounts, special files or missing permissions.') + [Environment]::NewLine + $path
+            $message = (Localize '已停止操作。请检查下列路径、链接、挂载点和访问权限。' 'Setup stopped. Check for links, mounts, special files or missing permissions.') + [Environment]::NewLine + $message
+        }
+        try {
+            Refresh-Report
+            Show-Picker
+        } catch {
+            $state.Blocked = $true
+            $state.Expected = ''
+            $state.Reviewed = @()
+            foreach ($option in $boxes) { $option.IsChecked = $false }
+            foreach ($key in 'SwitchMode','Confirm','Targets','Install','Detected','Clear','Backup') {
+                $ui[$key].IsEnabled = $false
+            }
+            $ui.Review.Visibility = $ui.Confirm.Visibility = 'Collapsed'
+            $ui.Heading.Text = Localize '无法刷新安装信息' 'Unable to refresh setup'
+            $ui.Description.Text = Localize '请关闭并重新打开安装器。' 'Close and reopen setup.'
+            $ui.Count.Text = ''
+            $message += [Environment]::NewLine + $_.Exception.Message
         }
         $ui.Problem.Text = $message
         $ui.Alert.Visibility = 'Visible'
         $ui.Body.ScrollToBottom()
     } finally {
         [Windows.Input.Mouse]::OverrideCursor = $null
-        $ui.Install.IsEnabled = $true
-        $ui.Confirm.IsEnabled = $true
+        $ui.Install.IsEnabled = !$state.Blocked -and ($state.Done -or $state.Reviewed.Count -gt 0 -or
+            [bool]($boxes | Where-Object { $_.IsEnabled -and $_.IsChecked }))
+        $ui.Confirm.IsEnabled = !$state.Blocked -and $state.Reviewed.Count -gt 0
     }
 }
 

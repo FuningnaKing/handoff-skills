@@ -23,18 +23,21 @@
 **Windows**
 
 1. 双击 **`install.cmd`**（可能显示为 `install`），打开安装窗口。
-2. **勾选你用的 AI 客户端**。检测到的客户端会预先勾选，未检测到的也能手动选。比如只用 Codex，就点「清空」，再勾选「OpenAI Codex」。
-3. 点「安装」，看到「安装完成」后点「完成」。只会写入勾选的位置。取消勾选不会卸载已有技能。
+2. **勾选要安装或更新的客户端。** 顶部显示安装包版本，每行显示已装版本和可执行的操作。只用 Codex 时，点「清空」，再勾选「OpenAI Codex」。
+3. **更新旧版无需先卸载。** 改过的技能、安装残留和共享目录需要手动勾选。若仅缺少文件，「修复」只会补齐缺失的文件，无需备份。「确认覆盖」会替换所选位置的技能自带文件，保留自己添加的文件。
+4. 建议保留默认勾选的「更新或覆盖前自动备份原文件」。有备份时，在完成页复制备份路径，再点「完成」。全新安装和文件相同的重装无需备份。
 
-「共享目录」默认不勾选。如果你用 OpenCode，或需要让多个客户端从 `.agents/skills` 读取技能，可以勾选它。
+用 OpenCode 时请勾选「共享目录」。取消勾选不会卸载已有技能。v0.1.0 和 v0.1.1 的技能文件完全相同，v0.1.2 和 v0.1.3 也一样，所以这两组旧版会显示为版本范围。
 
 **macOS / Linux，或 Windows 手动安装**　在解压后的文件夹里打开终端。Windows 可在文件夹地址栏输入 `cmd` 并回车，macOS 可在 Finder 中右键文件夹 →「服务」→「新建位于文件夹位置的终端窗口」。粘贴下面这行，按回车。
 
 ```bash
-node bin/handoff-skills.mjs install --global --no-overwrite
+node bin/handoff-skills.mjs install --global
 ```
 
-上面的终端命令会安装到共享目录和所有检测到的客户端。只想装到 Codex，在末尾加 `--targets codex`。
+这条命令会安装或更新共享目录和所有已检测到的客户端，包含本地改过的同名技能。只想装到 Codex，在末尾加 `--targets codex`。加 `--dry-run` 可先预览。
+
+**恢复旧文件**　更新或覆盖时，安装器默认把原有的技能自带文件存入用户目录下的 `.handoff-skills-backups/`（项目安装时在项目根目录）。打开完成页或终端显示的备份路径，再打开对应客户端目录，例如 `codex/`。把里面的 `handoff` 和 `pickup` 文件夹合并复制回该客户端的 `skills` 目录，覆盖同名文件。
 
 安装完成后，**完全退出并重新打开 AI 客户端**。打开你平时写代码的项目，安装包文件夹可以关掉了。
 
@@ -129,7 +132,7 @@ node "$HOME/.agents/skills/pickup/scripts/handoff.mjs" recover
 | --- | --- |
 | `Install Node.js LTS` 或找不到 `node` | 安装 Node.js LTS，重新打开终端或安装器。运行 `node -v` 应显示 v18 或更高版本。 |
 | 找不到 `bin/handoff-skills.mjs` | 完整解压，确认当前目录里同时有 `bin`、`src`、`skills` 和 `install.cmd`。 |
-| `Existing skill differs` | 已有不同版本的同名技能。可取消勾选该位置，先装其他客户端。要更新时，把提示中的文件夹移到技能目录以外备份，再重试。 |
+| `Existing skill differs` | `--no-overwrite` 阻止了覆盖。核对路径后去掉该参数重新运行，默认会备份原文件。 |
 | 没看到技能 | 在解压目录运行 `node bin/handoff-skills.mjs doctor`。`global:YES` 表示该位置有两份技能说明和脚本，客户端是否加载请在新会话里试。缺少 Codex 时，在安装命令末尾加 `--targets codex` 重试。 |
 | AI 没发文件路径 | 在原对话里说「请确认交接单已保存，发我完整文件路径」。如果还没保存，试试上面的 `/handoff demo`。 |
 | 新对话找不到交接单 | 确认打开了同一个项目，任务名一致。也可以把文件路径发给它。若换了电脑，请直接附上检查过的交接单。 |
@@ -146,6 +149,7 @@ node "$HOME/.agents/skills/pickup/scripts/handoff.mjs" recover
 
 - **卸载后还能用？** 客户端也可能从「共享目录」读取技能。卸载共享副本会影响所有使用它的客户端。
 - **显示「已保护」？** 请检查路径和访问权限。卸载器会保留包含链接、挂载点、特殊文件或无法安全检查的位置。
+- **卸载中途失败？** 卸载器会尝试恢复本次已移走的文件。若提示 `Rollback incomplete`，请保留提示中的暂存目录，对照原位置检查文件后再重试。Windows 窗口会重新检查安装状态，若刷新失败，请关闭窗口再打开。
 
 **macOS / Linux 或使用命令行**　在解压目录打开终端。请先确认目录里有 `uninstall.cmd`，旧版（如 v0.1.1）会忽略卸载的 `--dry-run`，直接删除文件。下面以 Codex 为例，先预览清单。
 
@@ -157,9 +161,10 @@ node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run
 
 ## 进阶用法
 
-- Windows 安装窗口仅处理勾选的位置。终端命令 `install --global` 未指定 `--targets` 时会安装到当前用户的 `.agents/skills` 和已检测到的客户端目录。`--no-overwrite` 跳过相同版本，遇到不同版本会停止。**去掉此参数会覆盖同名文件**，更新前先备份。加 `--dry-run` 只预览位置。
+- Windows 安装窗口仅处理勾选的位置。命令行安装默认备份要替换的不同内容，加 `--no-backup` 关闭备份。加 `--no-overwrite` 跳过相同技能，遇到冲突会在写入前停止。
 - 指定客户端可加 `--targets claude,codex`。只给一个项目安装时，去掉 `--global` 并加 `--dir "项目路径"`。
 - 多个任务请用不同的名字。`/pickup` 不带名字时，单个任务会自动选中，有多个时可按名称或编号选择。
+- 搜索结果沿用当前完整列表的编号。若显示 `[3]`，用 `read 3` 读取。列表会随更新重新排序，归档前可用 `list` 核对。若任务名本身为 `3`，用 `read name:3` 或 `done name:3` 精确指定。
 - 下方短命令需要在解压目录运行一次 `npm link`（Windows 用 `npm.cmd link`）。也可将 `handoff-skills` 替换为 `node "解压目录的完整路径/bin/handoff-skills.mjs"`。**在要交接的项目目录里**运行记录、检查和读取命令。
 
 ## 命令参考（可选）
@@ -194,7 +199,7 @@ Git 项目会比较分支、HEAD 和文件状态，最多为 200 个有改动的
 
 ### 本地保存与分享
 
-- 交接单保存在 `.handoff/<任务名>.md`。更新同名任务时，旧版会备份到 `.handoff/history/`。`.handoff/.meta/` 保存本地路径和文件指纹。在 Git 项目中，工具尝试通过 `.git/info/exclude` 排除 `.handoff/`，保留原有 `.gitignore`。
+- 交接单保存在 `.handoff/<任务名>.md`。更新同名任务时，旧版会备份到 `.handoff/history/`。`.handoff/.meta/` 保存本地路径和文件指纹。工具会尝试将 `.handoff/`、`.handoff-skills-backups/` 和 `.handoff-skills-tmp-*/` 加入 Git 本地排除规则，保留原有 `.gitignore`。已被 Git 跟踪的文件仍需自行检查。
 - 脱敏规则可识别常见密钥、令牌、密码、连接串和私钥块，仍可能漏检。分享前请检查内容，避免在任务名、分支名、路径和日志里放入敏感信息。历史备份可能保留原文。
 - 仅 `copy` 命令或给 `snap`、`check` 显式加上 `--copy` 才会请求写入剪贴板。凭证检查失败会阻止复制。剪贴板写入失败时，命令返回退出码 1，保留已保存的交接单。
 - `read` 和 `copy` 均会脱敏，保留原始文件。加上 `--plain` 可简化 Markdown 标记。若文件保存的是聊天客户端转义过的完整交接单，纯文本模式还会尝试还原一层转义。

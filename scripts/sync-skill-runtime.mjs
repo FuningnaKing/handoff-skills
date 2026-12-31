@@ -66,9 +66,9 @@ function _age(ms) {
 }
 function _printAmbiguous(slots) {
   console.log(\`Multiple active handoff slots (\${slots.length}):\`);
-  slots.forEach((s, i) => {
+  slots.forEach(s => {
     const br = s.branch ? \` [\${s.branch}]\` : '';
-    console.log(\`  [\${i + 1}] \${s.slot} — "\${s.title}"\${br} (\${_age(s.updatedMs)}, ~\${s.tokensEstimate} tok)\`);
+    console.log(\`  [\${s.index}] \${s.slot} — "\${s.title}"\${br} (\${_age(s.updatedMs)}, ~\${s.tokensEstimate} tok)\`);
   });
 }
 
@@ -202,7 +202,8 @@ await (async function _main() {
 })();
 `;
 
-const bundle = `#!/usr/bin/env node\n// Auto-generated standalone runtime for handoff-skills (zero dependencies).\n${[...imports].join('')}${source}\n${runnerTail}`;
+const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const bundle = `#!/usr/bin/env node\n// handoff-skills v${version}\n// Auto-generated standalone runtime for handoff-skills (zero dependencies).\n${[...imports].join('')}${source}\n${runnerTail}`;
 
 for (const skill of ['handoff', 'pickup']) {
   const outPath = path.join(ROOT, 'skills', skill, 'scripts', 'handoff.mjs');

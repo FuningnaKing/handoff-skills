@@ -9,6 +9,7 @@ if /i "%~1"=="--uninstall" (
 echo handoff-skills    /handoff + /pickup
 echo.
 if not exist "%~dp0bin\handoff-skills.mjs" goto extract
+if not exist "%~dp0package.json" goto extract
 if not exist "%~dp0src\installer.mjs" goto extract
 if not exist "%~dp0src\core.mjs" goto extract
 if not exist "%~dp0src\recovery.mjs" goto extract

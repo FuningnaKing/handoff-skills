@@ -1,11 +1,14 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BACKUP_DIR, STAGE_PREFIX, ensureGitExclude } from './core.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const PKG_ROOT = path.resolve(__dirname, '..');
+export const { version: PACKAGE_VERSION } = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
 export const SKILLS_SOURCE_DIR = path.join(PKG_ROOT, 'skills');
 export const SKILL_NAMES = ['handoff', 'pickup'];
 const SKILL_FILES = ['SKILL.md', path.join('scripts', 'handoff.mjs')];
@@ -70,19 +73,6 @@ export function getTargetSpecs(homeDir = os.homedir(), projectDir = process.cwd(
   };
 }
 
-function copyDirRecursive(src, dest, noOverwrite) {
-  fs.mkdirSync(dest, { recursive: !noOverwrite });
-  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, ent.name);
-    const d = path.join(dest, ent.name);
-    if (ent.isDirectory()) {
-      copyDirRecursive(s, d, noOverwrite);
-    } else if (ent.isFile()) {
-      fs.copyFileSync(s, d, noOverwrite ? fs.constants.COPYFILE_EXCL : 0);
-    }
-  }
-}
-
 export function resolveTargets({ scope = 'local', targets = [], homeDir = os.homedir(), projectDir = process.cwd() } = {}) {
   const specs = getTargetSpecs(homeDir, projectDir);
   const allKeys = Object.keys(specs);
@@ -114,51 +104,161 @@ export function resolveTargets({ scope = 'local', targets = [], homeDir = os.hom
 
 export function installSkills({
   scope = 'local',
-  targets = [],
+  targets,
   homeDir = os.homedir(),
   projectDir = process.cwd(),
   dryRun = false,
   noOverwrite = false,
+  backup = true,
+  expected,
 } = {}) {
+  if (!['local', 'global'].includes(scope)) throw new Error('Invalid install scope.');
+  if (targets !== undefined && (!Array.isArray(targets) || !targets.length)) {
+    throw new Error('Choose at least one install target.');
+  }
+  const root = path.resolve(scope === 'global' ? homeDir : projectDir);
   const specs = getTargetSpecs(homeDir, projectDir);
   const chosen = resolveTargets({ scope, targets, homeDir, projectDir });
+  const source = packageFiles();
   const installed = [];
   const pending = [];
 
-  // Check every destination before writing to any of the detected clients.
-  for (const targetKey of chosen) {
-    const baseDir = scope === 'global' ? specs[targetKey].globalDir : specs[targetKey].localDir;
-    const skillDirs = [];
-    for (const skillName of SKILL_NAMES) {
-      const srcDir = path.join(SKILLS_SOURCE_DIR, skillName);
-      const destDir = path.join(baseDir, skillName);
-      if (!hasSkillFiles(srcDir)) {
-        throw new Error(`Missing skill files in ${srcDir}. Extract the entire ZIP and try again.`);
-      }
-      if (noOverwrite && fs.lstatSync(destDir, { throwIfNoEntry: false })) {
-        if (!sameSkill(srcDir, destDir)) {
-          throw new Error(`Existing skill differs: ${destDir}\nNo files changed. Move this folder to a backup location and retry, or choose another --targets value.`);
+  for (const target of chosen) {
+    const baseDir = path.resolve(scope === 'global' ? specs[target].globalDir : specs[target].localDir);
+    const skillDirs = SKILL_NAMES.map(name => path.join(baseDir, name));
+    const location = inspectLocation(root, baseDir, source);
+    const { action, version, files, skills, snapshot } = location;
+    if (action === 'protected') throw new Error(`Protected skill: ${baseDir}`);
+    if (noOverwrite) {
+      for (const [i, skill] of skills.entries()) {
+        if (skill.state === 'absent') continue;
+        if (files.some(f => f.skill === SKILL_NAMES[i] && !f.same)) {
+          throw new Error(`Existing skill differs: ${skillDirs[i]}\nNo files changed. Omit --no-overwrite to update with a backup.`);
         }
-      } else {
-        pending.push({ srcDir, destDir });
       }
-      skillDirs.push(destDir);
+    }
+    const willBackup = backup && !noOverwrite && location.willBackup;
+    for (const file of files) {
+      if (file.prior && (noOverwrite || action === 'repair')) continue;
+      pending.push({ ...file, target, willBackup });
     }
     installed.push({
-      target: targetKey,
-      label: specs[targetKey].label,
-      baseDir,
-      skillDirs,
+      target, label: specs[target].label, baseDir, skillDirs, version, snapshot, willBackup,
+      action: noOverwrite ? (location.installed ? 'skip' : 'install') : action,
     });
   }
-
-  if (!dryRun) {
-    for (const { srcDir, destDir } of pending) {
-      fs.mkdirSync(path.dirname(destDir), { recursive: true });
-      copyDirRecursive(srcDir, destDir, noOverwrite);
+  if (expected !== undefined && expected !== installed.map(item => item.snapshot).join(',')) {
+    throw new Error('Installation changed. Review the new versions before retrying.');
+  }
+  const backupRoot = path.join(root, BACKUP_DIR);
+  if (installed.some(item => item.willBackup)) {
+    const entry = fs.lstatSync(backupRoot, { throwIfNoEntry: false });
+    if (entry && (!entry.isDirectory() || entry.isSymbolicLink() || entry.dev !== fs.lstatSync(root).dev)) {
+      throw new Error(`Protected skill: ${backupRoot}`);
     }
   }
-  return { scope, dryRun, installed };
+  let backupDir = null;
+  if (!dryRun && pending.length) {
+    fs.mkdirSync(root, { recursive: true });
+    if (scope === 'local') ensureGitExclude(root);
+    backupDir = applyInstall(root, installed, pending, source, backupRoot);
+  }
+  return { scope, dryRun, packageVersion: PACKAGE_VERSION, installed, backupDir };
+}
+
+// Keep originals on the same volume until every replacement has succeeded.
+// The optional, persistent backup is independent of this short-lived staging area.
+function applyInstall(root, installed, pending, source, backupRoot) {
+  const device = fs.lstatSync(root).dev;
+  const created = [];
+  function ensureDir(dir) {
+    const parts = path.relative(root, dir).split(path.sep);
+    let current = root;
+    for (const part of ['', ...parts]) {
+      current = path.join(current, part);
+      let entry = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!entry) {
+        fs.mkdirSync(current, { mode: 0o700 });
+        created.push(current);
+        entry = fs.lstatSync(current);
+      }
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.dev !== device) {
+        throw new Error(`Protected skill: ${current}`);
+      }
+    }
+  }
+
+  const stage = fs.mkdtempSync(path.join(root, STAGE_PREFIX));
+  let backupDir = null;
+  let backupComplete = false;
+  const changes = [];
+  try {
+    if (pending.some(f => f.willBackup)) {
+      ensureDir(backupRoot);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      backupDir = fs.mkdtempSync(path.join(backupRoot, stamp + '-'));
+      for (const file of pending) {
+        if (!file.willBackup || !file.prior) continue;
+        const copy = path.join(backupDir, file.target, file.skill, file.name);
+        fs.mkdirSync(path.dirname(copy), { recursive: true });
+        fs.copyFileSync(file.dest, copy, fs.constants.COPYFILE_EXCL);
+        if (identify(copy).raw !== file.prior.raw) throw new Error(`Installation changed: ${file.dest}`);
+      }
+      backupComplete = true;
+    }
+    for (const [i, file] of pending.entries()) {
+      file.staged = path.join(stage, `new-${i}`);
+      fs.copyFileSync(file.src, file.staged, fs.constants.COPYFILE_EXCL);
+    }
+    for (const item of installed) {
+      if (inspectLocation(root, item.baseDir, source).snapshot !== item.snapshot) {
+        throw new Error(`Installation changed: ${item.baseDir}`);
+      }
+    }
+    for (const [i, file] of pending.entries()) {
+      ensureDir(path.dirname(file.dest));
+      const entry = fs.lstatSync(file.dest, { throwIfNoEntry: false });
+      if (file.prior ? !entry?.isFile() || identify(file.dest).raw !== file.prior.raw : entry) {
+        throw new Error(`Installation changed: ${file.dest}`);
+      }
+      if (file.prior) {
+        file.original = path.join(stage, `old-${i}`);
+        fs.renameSync(file.dest, file.original);
+        changes.push(file);
+      }
+      fs.renameSync(file.staged, file.dest);
+      if (!file.prior) changes.push(file);
+    }
+  } catch (err) {
+    const failures = [];
+    for (const file of changes.reverse()) {
+      try {
+        if (file.original) fs.renameSync(file.original, file.dest);
+        else fs.unlinkSync(file.dest);
+      } catch (rollback) {
+        failures.push(rollback.message);
+      }
+    }
+    if (backupDir && !backupComplete) {
+      try {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+        backupDir = null;
+      } catch (cleanup) {
+        err.message += `\nIncomplete backup in ${backupDir}: ${cleanup.message}`;
+      }
+    }
+    for (const dir of created.reverse()) {
+      try { fs.rmdirSync(dir); } catch { /* Keep nonempty folders, including backups. */ }
+    }
+    if (failures.length) {
+      throw new Error(`${err.message}\nRollback incomplete. Check ${stage}\n${failures.join('\n')}`);
+    }
+    fs.rmSync(stage, { recursive: true, force: true });
+    if (backupComplete) err.message += `\nBackup folder: ${backupDir}`;
+    throw err;
+  }
+  fs.rmSync(stage, { recursive: true, force: true });
+  return backupDir;
 }
 
 // A selected skill is a folder, independent of the installer version.
@@ -207,13 +307,75 @@ function matchesPackage(dir, { installed, dirs, files }) {
     sameSkill(src, dir);
 }
 
-function inspectLocation(root, baseDir) {
+// These pairs shipped identical skill files, without a version marker.
+// Fingerprint the four files in SKILL_NAMES / SKILL_FILES order, ignoring CRLF.
+const LEGACY_PACKAGES = new Map([
+  ['b6ab302d36444ce057343d5058b096e48b6fae28c5ea4a97474efd7c479963b0', '0.1.0–0.1.1'],
+  ['604c67fdae44e690cc535abbe4e15796fd26ecd45d6aa51d2bbb51ff4b6a925f', '0.1.2–0.1.3'],
+]);
+
+function digest(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function identify(file) {
+  const data = fs.readFileSync(file);
+  // Preserve arbitrary bytes. A BOM or a lone CR is a local change.
+  const content = data.toString('latin1').replace(/\r\n/g, '\n');
+  const version = /^#![^\n]*\n\/\/ handoff-skills v(\d+\.\d+\.\d+)\n/.exec(content)?.[1];
+  return { raw: digest(data), normalized: digest(Buffer.from(content, 'latin1')), version };
+}
+
+function packageFiles() {
+  return SKILL_NAMES.flatMap(skill => {
+    const dir = path.join(SKILLS_SOURCE_DIR, skill);
+    if (!hasSkillFiles(dir)) {
+      throw new Error(`Missing skill files in ${dir}. Extract the entire ZIP and try again.`);
+    }
+    return SKILL_FILES.map(name => {
+      const src = path.join(dir, name);
+      return { skill, name, src, ...identify(src) };
+    });
+  });
+}
+
+function inspectLocation(root, baseDir, source) {
   const skills = SKILL_NAMES.map(skill => inspectSkill(root, path.join(baseDir, skill)));
   const installed = skills.every(s => s.installed);
   const uninstall = skills.some(s => s.state === 'protected') ? 'protected'
     : skills.every(s => s.state === 'absent') ? 'absent'
     : installed ? 'ready' : 'partial';
-  return { installed, uninstall };
+  const blocked = { installed, uninstall, action: 'protected', willBackup: false, version: null, snapshot: null };
+  if (uninstall === 'protected') return blocked;
+
+  const files = [];
+  try {
+    for (const { skill, name, src, normalized } of source) {
+      const dest = path.join(baseDir, skill, name);
+      const inventory = skills[SKILL_NAMES.indexOf(skill)];
+      const present = inventory.files?.has(dest) || false;
+      // A directory in place of a managed file, a case alias, or a non-directory
+      // scripts entry prevents installation but does not prevent manual removal.
+      if (!present) {
+        if (fs.lstatSync(dest, { throwIfNoEntry: false })) return blocked;
+        const parent = fs.lstatSync(path.dirname(dest), { throwIfNoEntry: false });
+        if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) return blocked;
+      }
+      const prior = present ? identify(dest) : null;
+      files.push({ skill, name, src, dest, prior, same: prior?.normalized === normalized });
+    }
+  } catch {
+    return blocked;
+  }
+  const runtimes = files.filter(f => f.name !== 'SKILL.md');
+  const declared = runtimes[0].prior?.version;
+  const legacy = installed && LEGACY_PACKAGES.get(digest(files.map(f => f.prior.normalized).join(',')));
+  const version = legacy || (declared && runtimes.every(f => f.prior?.version === declared) ? declared : null);
+  const willBackup = files.some(f => f.prior && !f.same);
+  const action = uninstall === 'absent' ? 'install' : files.every(f => f.same) ? 'reinstall'
+    : !willBackup ? 'repair' : legacy ? 'update' : 'overwrite';
+  const snapshot = digest(JSON.stringify([baseDir, skills.map(s => s.state), files.map(f => f.prior?.raw)]));
+  return { installed, uninstall, version, action, willBackup, snapshot, files, skills };
 }
 
 export function uninstallSkills({
@@ -230,7 +392,7 @@ export function uninstallSkills({
   if (!['global', 'local'].includes(scope)) throw new Error('Invalid uninstall scope.');
   const specs = getTargetSpecs(homeDir, projectDir);
   const keys = resolveTargets({ scope, targets, homeDir, projectDir });
-  const root = scope === 'global' ? homeDir : projectDir;
+  const root = path.resolve(scope === 'global' ? homeDir : projectDir);
   const planned = [];
   const removed = [];
 
@@ -248,7 +410,7 @@ export function uninstallSkills({
 
   // Check every selection before the first write, then recheck each skill.
   for (const target of keys) {
-    const baseDir = scope === 'global' ? specs[target].globalDir : specs[target].localDir;
+    const baseDir = path.resolve(scope === 'global' ? specs[target].globalDir : specs[target].localDir);
     for (const skill of SKILL_NAMES) {
       const dir = path.join(baseDir, skill);
       if (inspectForRemoval(dir)) planned.push({ target, skill, path: dir });
@@ -257,38 +419,113 @@ export function uninstallSkills({
 
   // The Windows confirmation dialog must match the whole plan, even for partial installs.
   if (expected !== undefined && expected !== planned.map(r => r.target + '/' + r.skill).join(',')) {
-    throw new Error('Uninstall list changed. No files changed. Go back and review the list again.');
+    throw new Error('Uninstall list changed. No files changed. Review the list again.');
   }
-  if (!dryRun) {
-    for (const item of planned) {
-      const skill = inspectForRemoval(item.path);
-      if (!skill) continue;
-      // Remove only inspected entries. A newly added file prevents rmdir.
-      for (const file of skill.files.keys()) fs.unlinkSync(file);
-      for (const folder of skill.dirs.reverse()) fs.rmdirSync(folder);
-      removed.push(item);
-    }
+  if (!dryRun && planned.length) {
+    if (scope === 'local') ensureGitExclude(root);
+    applyUninstall(root, planned, inspectForRemoval);
+    removed.push(...planned);
   }
   return { scope, dryRun, planned, removed };
+}
+
+// Stage individual files so a newly created entry makes rmdir fail instead
+// of deleting uninspected content. All selected clients share one rollback.
+function applyUninstall(root, planned, inspectForRemoval) {
+  const device = fs.lstatSync(root).dev;
+  const moved = [];
+  const removedDirs = [];
+  function checkDir(dir) {
+    let current = root;
+    let entry;
+    for (const part of ['', ...path.relative(root, dir).split(path.sep)]) {
+      current = path.join(current, part);
+      entry = fs.lstatSync(current);
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.dev !== device) {
+        throw new Error(`Protected skill: ${current}`);
+      }
+    }
+    return entry;
+  }
+  checkDir(root);
+  const stage = fs.mkdtempSync(path.join(root, STAGE_PREFIX));
+  try {
+    for (const item of planned) {
+      const skill = inspectForRemoval(item.path);
+      if (!skill) throw new Error('Uninstall list changed during removal: ' + item.path);
+      for (const file of skill.files.keys()) {
+        const saved = path.join(stage, path.relative(root, file));
+        fs.mkdirSync(path.dirname(saved), { recursive: true });
+        checkDir(path.dirname(file));
+        const entry = fs.lstatSync(file);
+        if (!entry.isFile() || entry.dev !== device) throw new Error(`Protected skill: ${file}`);
+        fs.renameSync(file, saved);
+        moved.push({ file, saved });
+      }
+      for (const dir of skill.dirs.reverse()) {
+        const { mode } = checkDir(dir);
+        fs.rmdirSync(dir);
+        removedDirs.push({ dir, mode });
+      }
+    }
+  } catch (err) {
+    const failures = [];
+    for (const { dir, mode } of removedDirs.reverse()) {
+      try {
+        checkDir(path.dirname(dir));
+        if (!fs.lstatSync(dir, { throwIfNoEntry: false })) fs.mkdirSync(dir, { mode });
+        checkDir(dir);
+      } catch (rollback) { failures.push(rollback.message); }
+    }
+    for (const { file, saved } of moved.reverse()) {
+      try {
+        checkDir(path.dirname(file));
+        // Both methods fail if someone wrote a replacement during uninstall.
+        try { fs.linkSync(saved, file); }
+        catch (linkError) {
+          if (linkError.code === 'EEXIST') throw linkError;
+          fs.copyFileSync(saved, file, fs.constants.COPYFILE_EXCL);
+        }
+      } catch (rollback) { failures.push(rollback.message); }
+    }
+    if (failures.length) {
+      throw new Error(`${err.message}\nRollback incomplete. Check ${stage}\n${failures.join('\n')}`);
+    }
+    try { fs.rmSync(stage, { recursive: true, force: true }); }
+    catch (cleanup) { err.message += `\nCheck staging folder ${stage}: ${cleanup.message}`; }
+    throw err;
+  }
+  try { fs.rmSync(stage, { recursive: true, force: true }); }
+  catch (err) { throw new Error(`Skills removed. Could not clean up ${stage}: ${err.message}`); }
 }
 
 export function inspectInstallations({ homeDir = os.homedir(), projectDir = process.cwd() } = {}) {
   const specs = getTargetSpecs(homeDir, projectDir);
   const report = [];
+  const source = packageFiles();
   for (const [key, spec] of Object.entries(specs)) {
-    const global = inspectLocation(homeDir, spec.globalDir);
-    const local = inspectLocation(projectDir, spec.localDir);
+    const global = inspectLocation(homeDir, spec.globalDir, source);
+    const local = inspectLocation(projectDir, spec.localDir, source);
     report.push({
       target: key,
+      packageVersion: PACKAGE_VERSION,
       label: spec.label,
       detectedGlobal: fs.existsSync(spec.detectGlobal),
       globalDir: spec.globalDir,
       globalInstalled: global.installed,
       globalUninstall: global.uninstall,
+      globalVersion: global.version,
+      globalAction: global.action,
+      globalWillBackup: global.willBackup,
+      globalSnapshot: global.snapshot,
       detectedLocal: fs.existsSync(spec.detectLocal),
       localDir: spec.localDir,
       localInstalled: local.installed,
       localUninstall: local.uninstall,
+      localVersion: local.version,
+      localAction: local.action,
+      localWillBackup: local.willBackup,
+      localSnapshot: local.snapshot,
     });
   }
   return report;

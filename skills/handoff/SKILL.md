@@ -17,7 +17,7 @@ Use the user's requested slot or reuse the slot picked up for this task. Otherwi
 node "<SCRIPT>" snap "<slot>" --title "<short task title>" --agent "<your agent name>"
 ```
 
-Use the path and slot returned by the command. In a Git worktree this can be above the current directory. Attach `--error-file <path>` only for a reviewed, relevant log.
+Use the path and slot returned by the command. For all-digit names such as `3`, use `name:3` in subsequent commands and the pickup suggestion. In a Git worktree the saved path can be above the current directory. Attach `--error-file <path>` only for a reviewed, relevant log.
 
 ## 3. Complete the note
 

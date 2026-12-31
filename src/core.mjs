@@ -6,10 +6,15 @@ import path from 'node:path';
 export const HANDOFF_DIR = '.handoff';
 export const META_DIR = '.meta';
 export const HISTORY_DIR = 'history';
+export const BACKUP_DIR = '.handoff-skills-backups';
+export const STAGE_PREFIX = '.handoff-skills-tmp-';
+const LOCAL_DIRS = [HANDOFF_DIR, BACKUP_DIR, STAGE_PREFIX + '*'];
+const GIT_EXCLUSIONS = LOCAL_DIRS.map(dir => ':(exclude,glob)**/' + dir + '/**');
 
 const IGNORED_DIRS = new Set([
   '.git',
-  '.handoff',
+  HANDOFF_DIR,
+  BACKUP_DIR,
   'node_modules',
   'dist',
   'build',
@@ -318,7 +323,7 @@ function scanWorkspaceFiles(rootDir, coverage) {
     // Pick the same window across filesystems, independent of modification time.
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     for (const ent of entries) {
-      if (IGNORED_DIRS.has(ent.name)) continue;
+      if (IGNORED_DIRS.has(ent.name) || (ent.isDirectory() && ent.name.startsWith(STAGE_PREFIX))) continue;
       const abs = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         if (depth >= MAX_DIR_DEPTH) {
@@ -409,7 +414,7 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
         .filter(Boolean)
     : [];
 
-  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall']);
+  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall', '--', ...GIT_EXCLUSIONS]);
   const staged = [];
   const modified = [];
   const untracked = [];
@@ -424,7 +429,7 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
       const xy = records[i].slice(0, 2);
       const rel = records[i].slice(3);
       if (/[RC]/.test(xy)) i++;
-      if (rel === '.handoff' || rel.startsWith('.handoff/')) continue;
+      if (rel === HANDOFF_DIR) continue;
       gitStatus[rel] = xy;
       if (xy === '??') {
         untracked.push(rel);
@@ -435,8 +440,8 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
     }
   }
 
-  const diffStatRes = runGit(repoRoot, ['diff', '--stat', 'HEAD']);
-  const diffStatFallback = !diffStatRes.ok ? runGit(repoRoot, ['diff', '--stat']) : diffStatRes;
+  const diffStatRes = runGit(repoRoot, ['diff', '--stat', 'HEAD', '--', ...GIT_EXCLUSIONS]);
+  const diffStatFallback = !diffStatRes.ok ? runGit(repoRoot, ['diff', '--stat', '--', ...GIT_EXCLUSIONS]) : diffStatRes;
   const diffStatLines = (diffStatFallback.stdout || '')
     .split('\n')
     .map((l) => l.trimEnd())
@@ -476,7 +481,7 @@ export function collectWorkspaceSnapshot(cwd = process.cwd()) {
 }
 
 /**
- * Ensures `.handoff/` is excluded locally via `.git/info/exclude` without
+ * Excludes notes, installer backups and staging via `.git/info/exclude` without
  * touching the repository's tracked `.gitignore`.
  */
 export function ensureGitExclude(repoRoot) {
@@ -490,9 +495,11 @@ export function ensureGitExclude(repoRoot) {
     fs.mkdirSync(infoDir, { recursive: true });
     const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
-    if (lines.includes('.handoff/') || lines.includes('.handoff')) return false;
+    const missing = LOCAL_DIRS.filter(dir => !lines.includes(dir + '/') && !lines.includes(dir));
+    if (!missing.length) return false;
     const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-    fs.appendFileSync(excludeFile, `${prefix}# handoff-skills local slots\n.handoff/\n`, 'utf8');
+    fs.appendFileSync(excludeFile, prefix + '# handoff-skills local files\n' +
+      missing.map(dir => dir + '/\n').join(''), 'utf8');
     return true;
   } catch {
     return false;
@@ -810,7 +817,8 @@ export function listHandoffSlots(cwd = process.cwd()) {
     });
   }
 
-  items.sort((a, b) => b.updatedMs - a.updatedMs);
+  items.sort((a, b) => b.updatedMs - a.updatedMs || (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0));
+  items.forEach((slot, i) => { slot.index = i + 1; });
   return items;
 }
 
@@ -833,21 +841,24 @@ export function resolveSlotForPickup(cwd = process.cwd(), selector = '') {
     return { status: 'ambiguous', slots };
   }
 
-  // Numeric index (1-based)
+  // Indexes always refer to the full list, including in filtered results.
+  const missing = { status: 'not_found', selector: trimmed, slots };
+  if (trimmed.startsWith('name:')) {
+    const slot = slots.find(s => s.slot === trimmed.slice(5));
+    return slot ? { status: 'matched', slot, slots } : missing;
+  }
   if (/^\d+$/.test(trimmed)) {
-    const idx = Number(trimmed) - 1;
-    if (idx >= 0 && idx < slots.length) {
-      return { status: 'matched', slot: slots[idx], slots };
-    }
+    const slot = slots[Number(trimmed) - 1];
+    return slot ? { status: 'matched', slot, slots } : missing;
   }
 
-  const safe = sanitizeSlot(trimmed);
-  const exact = slots.find((s) => s.slot === safe || s.slot === trimmed);
+  const safe = sanitizeSlot(trimmed, '');
+  const exact = slots.find(s => s.slot === trimmed) || (safe && slots.find(s => s.slot === safe));
   if (exact) return { status: 'matched', slot: exact, slots };
 
   const partial = slots.filter(
     (s) =>
-      s.slot.includes(safe) ||
+      (safe && s.slot.includes(safe)) ||
       s.title.toLowerCase().includes(trimmed.toLowerCase())
   );
   if (partial.length === 1) {
@@ -857,7 +868,7 @@ export function resolveSlotForPickup(cwd = process.cwd(), selector = '') {
     return { status: 'ambiguous', slots: partial };
   }
 
-  return { status: 'not_found', selector: trimmed, slots };
+  return missing;
 }
 
 // A missing entry in a truncated scan is not proof of deletion. Probe only
@@ -1091,11 +1102,12 @@ export function archiveDoneSlot(cwd = process.cwd(), slotSelector = '') {
     return { ok: false, resolution: resolved };
   }
   const target = resolved.slot;
-  const root = path.dirname(path.dirname(target.mdPath));
-  const paths = getHandoffPaths(root, target.slot);
-  const archivedPath = archiveExistingSlot(paths);
-  if (fs.existsSync(paths.mdPath)) fs.unlinkSync(paths.mdPath);
-  if (fs.existsSync(paths.metaPath)) fs.unlinkSync(paths.metaPath);
+  // Imported filenames may not round-trip through sanitizeSlot.
+  const historyDir = path.join(path.dirname(target.mdPath), HISTORY_DIR);
+  const archivedPath = archiveExistingSlot({ ...target, historyDir });
+  if (!archivedPath) throw new Error('Slot disappeared before archiving: ' + target.mdPath);
+  fs.unlinkSync(target.mdPath);
+  if (fs.existsSync(target.metaPath)) fs.unlinkSync(target.metaPath);
   return { ok: true, slot: target.slot, archivedPath };
 }
 

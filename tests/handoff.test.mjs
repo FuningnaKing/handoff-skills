@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   archiveDoneSlot,
   checkHandoffFile,
+  collectWorkspaceSnapshot,
   createOrUpdateHandoff,
   estimateTokens,
   listHandoffSlots,
@@ -412,6 +413,95 @@ function workspace(t) {
   return cwd;
 }
 
+test('filtered matches keep full-list numbers for read and done across all runners', (t) => {
+  for (const file of ['bin/handoff-skills.mjs', 'skills/handoff/scripts/handoff.mjs', 'skills/pickup/scripts/handoff.mjs']) {
+    const cwd = workspace(t);
+    const script = fileURLToPath(new URL('../' + file, import.meta.url));
+    const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd, encoding: 'utf8', windowsHide: true });
+    for (const [i, slot] of ['bug-api', 'bug-web', 'release'].entries()) {
+      createOrUpdateHandoff({ cwd, slot, now: new Date(100000 + 1000 * i) });
+    }
+    const matches = run('read', 'bug');
+    assert.match(matches.stdout, /\[2\] bug-web/);
+    assert.match(matches.stdout, /\[3\] bug-api/);
+    assert.doesNotMatch(matches.stdout, /read 1\b/);
+    assert.deepEqual(resolveSlotForPickup(cwd, 'bug').slots.map(s => s.index), [2, 3]);
+    assert.equal(JSON.parse(run('read', '2', '--json').stdout).slot.slot, 'bug-web');
+    assert.equal(JSON.parse(run('done', '2', '--json').stdout).slot, 'bug-web');
+    assert.deepEqual(listHandoffSlots(cwd).map(s => s.slot), ['release', 'bug-api']);
+  }
+});
+
+test('numeric names are addressable explicitly and invalid indexes never match by substring', (t) => {
+  const cwd = workspace(t);
+  const numeric = createOrUpdateHandoff({ cwd, slot: '1', now: new Date(100000) });
+  createOrUpdateHandoff({ cwd, slot: 'version-99', now: new Date(200000) });
+  assert.equal(resolveSlotForPickup(cwd, '1').slot.slot, 'version-99');
+  fs.appendFileSync(numeric.mdPath, '\nPassword: DummyValue9988\n');
+  const hook = fileURLToPath(new URL('./clipboard-fixture.cjs', import.meta.url));
+  const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const copied = spawnSync(process.execPath, ['--require', hook, cli, 'copy', 'name:1'], {
+    cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, CLIP_LOG: path.join(cwd, 'clipboard.txt') },
+  });
+  assert.equal(copied.status, 0);
+  assert.match(copied.stderr, /check name:1 --fix/);
+  assert.equal(archiveDoneSlot(cwd, '99').ok, false);
+  assert.equal(archiveDoneSlot(cwd, 'name:1').slot, '1');
+  assert.equal(archiveDoneSlot(cwd, 'name:1').ok, false);
+});
+
+test('exact imported filename and metadata survive normalization collisions in either sort order', (t) => {
+  for (const importedTime of [100, 300]) {
+    const cwd = workspace(t);
+    const sibling = createOrUpdateHandoff({ cwd, slot: 'sprint-1', now: new Date(200000) });
+    const imported = path.join(cwd, '.handoff/sprint.1.md');
+    const meta = path.join(cwd, '.handoff/.meta/sprint.1.json');
+    fs.writeFileSync(imported, 'imported');
+    fs.utimesSync(imported, importedTime, importedTime);
+    fs.writeFileSync(meta, '{"title":"import"}');
+    assert.equal(resolveSlotForPickup(cwd, 'sprint.1').slot.mdPath, imported);
+    const result = archiveDoneSlot(cwd, 'sprint.1');
+    assert.equal(fs.readFileSync(result.archivedPath, 'utf8'), 'imported');
+    assert.equal(fs.existsSync(imported) || fs.existsSync(meta), false);
+    assert.ok(fs.existsSync(sibling.mdPath) && fs.existsSync(sibling.metaPath));
+  }
+});
+
+test('project backups and staging stay out of Git and workspace snapshots', (t) => {
+  for (const useGit of [true, false]) {
+    const cwd = workspace(t);
+    const projectDir = path.join(cwd, 'nested');
+    fs.mkdirSync(projectDir);
+    const git = (...args) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+    const exclude = path.join(cwd, '.git/info/exclude');
+    const existing = '.handoff/\n.codex/';
+    if (useGit) {
+      initGitRepo(cwd);
+      fs.mkdirSync(path.dirname(exclude), { recursive: true });
+      fs.writeFileSync(exclude, existing);
+    }
+    const options = { projectDir, targets: ['codex'] };
+    installSkills({ ...options, dryRun: true });
+    if (useGit) assert.equal(fs.readFileSync(exclude, 'utf8'), existing);
+    installSkills(options);
+    fs.writeFileSync(path.join(projectDir, '.codex/skills/handoff/SKILL.md'), 'mine');
+    const { backupDir } = installSkills(options);
+    const backup = path.join(backupDir, 'codex/handoff/SKILL.md');
+    const temp = path.join(projectDir, '.handoff-skills-tmp-abc123');
+    fs.mkdirSync(temp);
+    fs.writeFileSync(path.join(temp, 'original'), 'mine');
+    if (useGit) {
+      assert.doesNotMatch(git('add', '--dry-run', '-A'), /handoff-skills-/);
+      assert.equal(fs.readFileSync(exclude, 'utf8').split('.handoff-skills-backups/').length, 2);
+      git('add', '-f', '--', path.relative(cwd, backup));
+    }
+    const snapshot = collectWorkspaceSnapshot(cwd);
+    assert.doesNotMatch(JSON.stringify([snapshot.knownFiles, snapshot.fileHashes, snapshot.diffStat]), /handoff-skills-/);
+    const note = createOrUpdateHandoff({ cwd, slot: 'review' });
+    assert.doesNotMatch(fs.readFileSync(note.mdPath, 'utf8'), /handoff-skills-/);
+  }
+});
+
 test('handoff saves a checked Markdown file without printing the body or writing the clipboard', (t) => {
   const dir = workspace(t);
   const cwd = path.join(dir, '交接 demo');
@@ -784,6 +874,130 @@ test('install preview lists locations without claiming success or writing files'
   assert.deepEqual(fs.readdirSync(cwd), []);
 });
 
+test('update reports versions, preserves extras and backs up the previous pair outside skills', (t) => {
+  const homeDir = workspace(t);
+  const options = { homeDir, projectDir: homeDir, scope: 'global', targets: ['codex'] };
+  const report = () => inspectInstallations(options).find(r => r.target === 'codex');
+  const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url))).version;
+  assert.equal(report().globalAction, 'install');
+  assert.equal(installSkills(options).backupDir, null);
+  const before = report();
+  assert.equal(before.packageVersion, version);
+  assert.equal(before.globalVersion, version);
+  assert.equal(before.localVersion, version);
+  assert.equal(before.globalAction, 'reinstall');
+  const note = path.join(before.globalDir, 'handoff/SKILL.md');
+  const runtime = path.join(before.globalDir, 'pickup/scripts/handoff.mjs');
+  const extra = path.join(before.globalDir, 'handoff/mine.txt');
+  const original = fs.readFileSync(note);
+  const script = fs.readFileSync(runtime);
+  fs.writeFileSync(extra, 'keep');
+  fs.utimesSync(note, 100, 100);
+  assert.equal(installSkills(options).backupDir, null);
+  assert.notEqual(fs.statSync(note).mtimeMs, 100000);
+  fs.writeFileSync(note, 'modified\r\n');
+  assert.equal(report().globalAction, 'overwrite');
+  assert.equal(report().globalVersion, version);
+  const preview = installSkills({ ...options, dryRun: true });
+  assert.equal(preview.installed[0].action, 'overwrite');
+  assert.equal(preview.backupDir, null);
+  assert.deepEqual(fs.readdirSync(homeDir), ['.codex']);
+  assert.throws(() => installSkills({ ...options, expected: before.globalSnapshot }), /Installation changed/);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'modified\r\n');
+  const { backupDir } = installSkills(options);
+  assert.equal(path.dirname(backupDir), path.join(homeDir, '.handoff-skills-backups'));
+  assert.equal(fs.readFileSync(path.join(backupDir, 'codex/handoff/SKILL.md'), 'utf8'), 'modified\r\n');
+  assert.deepEqual(fs.readFileSync(path.join(backupDir, 'codex/pickup/scripts/handoff.mjs')), script);
+  assert.deepEqual(fs.readFileSync(note), original);
+  assert.equal(fs.readFileSync(extra, 'utf8'), 'keep');
+  fs.writeFileSync(runtime, 'unknown script');
+  assert.equal(report().globalVersion, null);
+  assert.equal(report().globalAction, 'overwrite');
+  fs.unlinkSync(note);
+  assert.equal(report().globalUninstall, 'partial');
+  const second = installSkills(options);
+  assert.notEqual(second.backupDir, backupDir);
+  assert.deepEqual(fs.readFileSync(note), original);
+  assert.deepEqual(fs.readFileSync(runtime), script);
+  uninstallSkills(options);
+  assert.equal(fs.readFileSync(path.join(backupDir, 'codex/handoff/SKILL.md'), 'utf8'), 'modified\r\n');
+});
+
+test('update checks the script body, scripts path and backup location before replacing anything', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, targets: ['codex'] };
+  const result = installSkills(options);
+  const status = () => inspectInstallations({ projectDir, homeDir: projectDir }).find(r => r.target === 'codex');
+  const runtime = path.join(result.installed[0].baseDir, 'pickup/scripts/handoff.mjs');
+  const folder = path.dirname(runtime);
+  const backupRoot = path.join(projectDir, '.handoff-skills-backups');
+  fs.appendFileSync(runtime, '\n// user change\n');
+  assert.equal(status().localVersion, result.packageVersion);
+  assert.equal(status().localAction, 'overwrite');
+  fs.writeFileSync(backupRoot, 'occupied');
+  assert.throws(() => installSkills(options), /Protected/);
+  assert.equal(fs.readFileSync(backupRoot, 'utf8'), 'occupied');
+  assert.match(fs.readFileSync(runtime, 'utf8'), /user change/);
+  fs.unlinkSync(backupRoot);
+  fs.renameSync(folder, path.join(projectDir, 'saved-scripts'));
+  fs.writeFileSync(folder, 'occupied');
+  assert.equal(status().localAction, 'protected');
+  assert.throws(() => installSkills(options), /Protected/);
+  assert.equal(fs.readFileSync(folder, 'utf8'), 'occupied');
+  assert.equal(fs.existsSync(backupRoot), false);
+  assert.ok(!fs.readdirSync(projectDir).some(name => name.startsWith('.handoff-skills-tmp-')));
+});
+
+test('update CLI accepts explicit opt-out and rejects malformed options before writing', (t) => {
+  const cwd = workspace(t);
+  const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [cli, 'install', '--json', ...args],
+    { cwd, env: { ...process.env, HOME: cwd, USERPROFILE: cwd }, encoding: 'utf8', windowsHide: true });
+  assert.equal(run('--targets', 'codex').status, 0);
+  const note = path.join(cwd, '.codex/skills/pickup/SKILL.md');
+  fs.writeFileSync(note, 'old');
+  for (const args of [['--targets'], ['--targets='], ['--targets', 'codex,'], ['--targtes', 'codex'],
+    ['--no-overwite'], ['--targets', 'codex,CODEX'], ['--no-backup=maybe'], ['--dry-run=maybe'], ['--targets', 'codex', '-t', 'all']]) {
+    assert.equal(run(...args).status, 1, args.join(' '));
+    assert.equal(fs.readFileSync(note, 'utf8'), 'old');
+  }
+  const result = run('--targets', 'codex', '--no-backup');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).backupDir, null);
+  assert.notEqual(fs.readFileSync(note, 'utf8'), 'old');
+  assert.deepEqual(fs.readdirSync(cwd), ['.codex']);
+});
+
+test('update preflights all paths and rolls back earlier clients on a write failure', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, targets: ['cursor', 'claude', 'codex'], backup: false };
+  installSkills({ projectDir, targets: ['claude', 'codex'] });
+  const first = path.join(projectDir, '.claude/skills/handoff/SKILL.md');
+  const last = path.join(projectDir, '.codex/skills/pickup/SKILL.md');
+  fs.writeFileSync(first, 'keep my changes');
+  fs.unlinkSync(last);
+  fs.mkdirSync(last);
+  assert.throws(() => installSkills(options), /Protected/);
+  assert.equal(fs.existsSync(path.join(projectDir, '.cursor')), false);
+  fs.rmdirSync(last);
+  fs.writeFileSync(last, 'also keep');
+  const rename = fs.renameSync;
+  let triggered = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === last && !triggered) {
+      triggered = true;
+      assert.notEqual(fs.readFileSync(first, 'utf8'), 'keep my changes');
+      throw new Error('simulated locked file');
+    }
+    return rename(from, to);
+  });
+  assert.throws(() => installSkills(options), /simulated locked file/);
+  assert.ok(triggered);
+  assert.equal(fs.readFileSync(first, 'utf8'), 'keep my changes');
+  assert.equal(fs.readFileSync(last, 'utf8'), 'also keep');
+  assert.deepEqual(fs.readdirSync(projectDir).sort(), ['.claude', '.codex']);
+});
+
 test('protected install skips identical files and preflights every target before writing', (t) => {
   const homeDir = workspace(t);
   const options = { scope: 'global', homeDir, noOverwrite: true };
@@ -819,6 +1033,73 @@ test('doctor requires both skill definitions and both nonempty runtimes', (t) =>
   fs.writeFileSync(path.join(report().localDir, 'pickup', 'SKILL.md'), '');
   assert.equal(report().globalInstalled, false);
   assert.equal(report().localInstalled, false);
+});
+
+test('missing files alone require repair without overwriting or backing up identical files', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, homeDir: projectDir, targets: ['codex'] };
+  const report = () => inspectInstallations(options).find(r => r.target === 'codex');
+  installSkills(options);
+  const dir = report().localDir;
+  const kept = path.join(dir, 'handoff/SKILL.md');
+  const missing = path.join(dir, 'pickup/SKILL.md');
+  fs.utimesSync(kept, 100, 100);
+  fs.unlinkSync(missing);
+  assert.equal(report().localAction, 'repair');
+  assert.equal(report().globalWillBackup, false);
+  assert.equal(installSkills(options).backupDir, null);
+  assert.equal(fs.statSync(kept).mtimeMs, 100000);
+  assert.ok(fs.existsSync(missing));
+  fs.unlinkSync(missing);
+  fs.writeFileSync(kept, 'edited');
+  assert.equal(report().localAction, 'overwrite');
+  assert.equal(report().globalWillBackup, true);
+  assert.ok(installSkills(options).backupDir);
+});
+
+for (const method of ['renameSync', 'rmdirSync']) {
+  test('uninstall restores all clients and custom content on late ' + method + ' failure', (t) => {
+    const projectDir = workspace(t);
+    const options = { projectDir, targets: ['claude', 'codex'] };
+    installSkills(options);
+    const first = path.join(projectDir, '.claude/skills/handoff');
+    const last = path.join(projectDir, '.codex/skills/pickup');
+    const custom = path.join(first, 'mine/notes.txt');
+    fs.mkdirSync(path.join(first, 'mine/empty'), { recursive: true });
+    fs.writeFileSync(custom, 'my edits');
+    const original = fs[method];
+    t.mock.method(fs, method, (src, ...args) => {
+      if (src === (method === 'renameSync' ? path.join(last, 'scripts/handoff.mjs') : last)) {
+        assert.equal(fs.existsSync(first), false);
+        throw new Error('locked file');
+      }
+      return original(src, ...args);
+    });
+    assert.throws(() => uninstallSkills(options), /locked file/);
+    assert.equal(fs.readFileSync(custom, 'utf8'), 'my edits');
+    assert.ok(fs.statSync(path.join(first, 'mine/empty')).isDirectory());
+    assert.deepEqual(fs.readdirSync(projectDir).sort(), ['.claude', '.codex']);
+    for (const client of options.targets) {
+      assert.equal(installSkills({ ...options, targets: [client], dryRun: true }).installed[0].action, 'reinstall');
+    }
+  });
+}
+
+test('uninstall rollback preserves concurrent edits and reports recoverable originals', (t) => {
+  const projectDir = workspace(t);
+  const options = { projectDir, targets: ['codex'] };
+  installSkills(options);
+  const first = path.join(projectDir, '.codex/skills/handoff/SKILL.md');
+  fs.writeFileSync(first, 'earlier edit');
+  const rmdir = fs.rmdirSync;
+  t.mock.method(fs, 'rmdirSync', (dir, ...args) => {
+    if (dir === path.dirname(first)) fs.writeFileSync(first, 'concurrent edit');
+    return rmdir(dir, ...args);
+  });
+  assert.throws(() => uninstallSkills(options), /Rollback incomplete.*\.handoff-skills-tmp-/);
+  assert.equal(fs.readFileSync(first, 'utf8'), 'concurrent edit');
+  const stage = fs.readdirSync(projectDir).find(name => name.startsWith('.handoff-skills-tmp-'));
+  assert.equal(fs.readFileSync(path.join(projectDir, stage, '.codex/skills/handoff/SKILL.md'), 'utf8'), 'earlier edit');
 });
 
 test('uninstall preview, scoped removal and retries leave notes and other skills alone', (t) => {
@@ -1034,7 +1315,7 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     assert.equal(incomplete.status, 1);
     assert.match(incomplete.stdout, /Extract the entire ZIP/);
     assert.match(run(env, 'uninstall.cmd').stdout, /Extract the entire ZIP/);
-    for (const item of ['bin', 'src', 'skills']) {
+    for (const item of ['bin', 'src', 'skills', 'package.json']) {
       fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
     const recovery = path.join(cwd, 'src', 'recovery.mjs');
@@ -1063,12 +1344,28 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     for (const app of ['.claude', '.codex']) fs.mkdirSync(path.join(home, app));
     exercise('single', ['codex']);
     const skill = path.join(home, '.codex', 'skills', 'pickup', 'SKILL.md');
-    const modified = fs.statSync(skill).mtimeMs;
+    fs.utimesSync(skill, 100, 100);
     exercise('multiple', ['codex', 'cursor', 'agents']);
-    assert.equal(fs.statSync(skill).mtimeMs, modified);
+    assert.notEqual(fs.statSync(skill).mtimeMs, 100000);
     fs.writeFileSync(skill, 'user version');
-    exercise('retry', ['claude', 'codex', 'cursor', 'agents']);
+    exercise('overwrite', ['claude', 'codex', 'cursor', 'agents']);
+    const backups = path.join(home, '.handoff-skills-backups');
+    const copies = fs.readdirSync(backups);
+    assert.equal(copies.length, 1);
+    assert.equal(fs.readFileSync(path.join(backups, copies[0], 'codex/pickup/SKILL.md'), 'utf8'), 'user version');
+    assert.notEqual(fs.readFileSync(skill, 'utf8'), 'user version');
+    exercise('edit-after-open', ['claude', 'codex', 'cursor', 'agents']);
+    assert.equal(fs.readFileSync(skill, 'utf8'), 'edited while open');
+    exercise('no-backup', ['claude', 'codex', 'cursor', 'agents']);
+    assert.notEqual(fs.readFileSync(skill, 'utf8'), 'edited while open');
+    assert.deepEqual(fs.readdirSync(backups), copies);
+    fs.unlinkSync(skill);
+    exercise('repair', ['claude', 'codex', 'cursor', 'agents']);
+    assert.deepEqual(fs.readdirSync(backups), copies);
+    fs.writeFileSync(skill, 'user version');
     exercise('switch', ['claude', 'codex', 'cursor', 'agents']);
+    exercise('locked', ['claude', 'codex', 'cursor', 'agents'], 'uninstall.cmd');
+    exercise('refresh-failed', ['claude', 'codex', 'cursor', 'agents'], 'uninstall.cmd');
     // A second skill appeared after the user reviewed a partial install.
     fs.renameSync(path.join(home, '.claude/skills/pickup'), path.join(home, 'saved-pickup'));
     exercise('changed', ['claude', 'codex', 'cursor', 'agents'], 'uninstall.cmd');

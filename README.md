@@ -23,20 +23,23 @@ Open a coding app that supports local skills, such as Codex or Claude Code, at l
 **Windows**
 
 1. Double-click **`install.cmd`** (it may appear as `install`) to open setup.
-2. **Choose your AI apps.** Detected apps start checked. You can also select an undetected app. For Codex alone, click **Clear**, then check **OpenAI Codex**.
-3. Click **Install**, then **Done**. Setup writes only to checked locations. Unchecking a location leaves existing skills in place.
+2. **Choose the apps to install or update.** The header shows the package version. Each row shows the installed version when known and the available action. For Codex alone, click **Clear**, then check **OpenAI Codex**.
+3. **You can update in place without uninstalling.** Select edited copies, partial installations and the shared folder manually. **Repair** fills in missing files without replacing existing files or creating a backup. **Overwrite** replaces bundled files and leaves files you added in place.
+4. Leave **Back up original files before updating or overwriting** checked to save the originals. If setup created a backup, copy the path on the completion screen before clicking **Done**. Fresh installs and identical reinstalls need no backup.
 
-The shared folder is optional and unchecked by default. Select it for OpenCode or apps that read skills from `.agents/skills`.
+Select the shared folder for OpenCode. Unchecking a location leaves its skills in place. Versions v0.1.0 and v0.1.1 shipped identical skill files, as did v0.1.2 and v0.1.3. Setup shows a version range for each pair.
 
 **macOS / Linux (or manual Windows install)**
 
 Open a terminal in the extracted folder. On macOS, right-click the folder in Finder → Services → New Terminal at Folder. On Windows, type `cmd` in the folder address bar and press Enter. Paste this line and press Enter.
 
 ```bash
-node bin/handoff-skills.mjs install --global --no-overwrite
+node bin/handoff-skills.mjs install --global
 ```
 
-The terminal command installs to the shared folder and all detected apps. For Codex alone, append `--targets codex`.
+This command installs or updates the shared folder and all detected apps, including locally edited copies. For Codex alone, append `--targets codex`. Add `--dry-run` to preview changes.
+
+**Restore original files.** By default, setup saves the existing bundled files under `.handoff-skills-backups/` in your home directory (the project root for local installs). Open the backup path shown by setup or the terminal, then open the app’s subfolder such as `codex/`. Merge the backed-up `handoff` and `pickup` folders into the app’s `skills` directory, replacing matching files.
 
 **Quit and reopen your coding app**, then open the project you actually want to work on. You can close the installer folder.
 
@@ -135,7 +138,7 @@ For web chat, review and attach `rescue.md` and explain the task. If you see `Ca
 | --- | --- |
 | `Install Node.js LTS` or `node` not found | Install Node.js LTS and reopen the terminal or launcher. `node -v` should print v18 or later. |
 | Cannot find `bin/handoff-skills.mjs` | Extract the whole archive and open the folder containing `bin`, `src`, `skills` and `install.cmd`. |
-| `Existing skill differs` | Uncheck that location to install to the other apps. To update it, move the folder named in the error outside your skills directory as a backup, then retry. |
+| `Existing skill differs` | `--no-overwrite` stopped the update. Check the paths and run the command again without that flag to update with a backup. |
 | Skill missing | Run `node bin/handoff-skills.mjs doctor` in the extracted folder. `global:YES` confirms both skill files and scripts are present. Check loading in a new chat. If Codex was missed, append `--targets codex` to the install command. |
 | No file path in the reply | In the original chat, ask “Please confirm the handoff was saved and give me its full path.” If it hasn’t been saved, try `/handoff demo`. |
 | New chat can’t find the note | Check the task name and project folder or give the agent the full file path. On a different computer, attach the reviewed note. |
@@ -150,6 +153,8 @@ For web chat, review and attach `rescue.md` and explain the task. If you see `Ca
 
 You can remove older, edited or incomplete copies. **Uninstall deletes the entire `handoff` and `pickup` folders in the selected locations, including custom files.** Back up anything you want to keep first. Your apps, other skills, project notes and history in `.handoff/` stay in place.
 
+If removal fails partway through, setup tries to restore the files it moved. If you see `Rollback incomplete`, keep the staging folder shown in the error and compare its files with the originals before retrying. Windows setup refreshes the list after a failure. Reopen the window if the refresh fails.
+
 - **Skills still available?** Your app may also read the shared folder. Removing the shared copy affects every app that uses it.
 - **Protected location?** Check the path and permissions. Setup skips locations it cannot inspect safely, including links, mount points and special files.
 
@@ -163,9 +168,10 @@ Check the paths, then run the command again without `--dry-run` and restart the 
 
 ## More options
 
-- Windows setup uses only checked locations. Running `install --global` without `--targets` installs into your user’s `.agents/skills` and detected clients. `--no-overwrite` skips matching skills and stops on conflicts. **Omitting it overwrites matching files** so back up any edits before updating. Add `--dry-run` for a preview only.
+- Windows setup uses only checked locations. Command-line installation backs up changed files by default. Add `--no-backup` to opt out. Use `--no-overwrite` to skip identical skills and stop before writing if there is a conflict.
 - Choose clients with `--targets claude,codex`. For one project, omit `--global` and add `--dir "/path/to/project"`.
 - Use a different name for each task. `/pickup` without a name selects a single task or offers a choice by name or number.
+- Search results keep the current full-list numbers. Use `read 3` for entry `[3]`. Updates can change the order, so check `list` before archiving. For a task named `3`, use `read name:3` or `done name:3`.
 - To enable the short commands below, run `npm link` (`npm.cmd link` on Windows) once in the extracted folder. Or replace `handoff-skills` with `node "/full/path/to/bin/handoff-skills.mjs"`. Run the commands that record, check or read a note **in your own project folder**.
 
 ## Optional command reference
@@ -200,7 +206,7 @@ In Git, the CLI compares branch, HEAD and status, and fingerprints up to 200 dir
 
 ### Local data and sharing
 
-- Notes live in `.handoff/<slot>.md`. Updates back up the previous Markdown in `.handoff/history/`. Metadata in `.handoff/.meta/` includes local paths and fingerprints. In Git the CLI tries to exclude `.handoff/` via `.git/info/exclude` without changing `.gitignore`.
+- Notes live in `.handoff/<slot>.md`. Updates back up the previous Markdown in `.handoff/history/`. Metadata in `.handoff/.meta/` includes local paths and fingerprints. The CLI tries to add `.handoff/`, `.handoff-skills-backups/` and `.handoff-skills-tmp-*/` to Git's local excludes without changing `.gitignore`. Review any files Git already tracks.
 - The redactor recognizes common keys, tokens, passwords, connection strings and private key blocks. Review the result before sharing. Keep sensitive data out of names, paths and logs. Older backups can still contain the original text.
 - Only `copy` or an explicit `--copy` on `snap` or `check` requests clipboard access. A failed secret check blocks copying. Clipboard errors return exit code 1 and leave the saved note in place.
 - `read` and `copy` mask detected credentials without editing the note. Add `--plain` to either to simplify Markdown for chat. For files containing a complete handoff escaped by a chat editor, this mode also attempts to undo one layer of escaping.

@@ -105,7 +105,7 @@
                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Border>
           <StackPanel>
-            <TextBlock Text="handoff-skills" FontSize="14" Foreground="#285BDB" FontWeight="SemiBold"/>
+            <TextBlock x:Name="Package" Text="handoff-skills" FontSize="14" Foreground="#285BDB" FontWeight="SemiBold"/>
             <TextBlock x:Name="Heading" TextWrapping="Wrap" FontSize="23" FontWeight="SemiBold" Margin="0,2,0,0"/>
           </StackPanel>
         </DockPanel>
@@ -119,7 +119,9 @@
           <Border BorderThickness="1" BorderBrush="#DCE3EE" CornerRadius="9" Padding="3">
             <StackPanel x:Name="Targets"/>
           </Border>
-          <TextBlock x:Name="Hint" Foreground="#52657F" FontSize="13" TextWrapping="Wrap" LineHeight="21" Margin="0,13,0,0"/>
+          <CheckBox x:Name="Backup" Style="{x:Null}" TabIndex="2" IsChecked="True" Margin="1,14,0,0"
+                    VerticalContentAlignment="Center" Cursor="Hand"/>
+          <TextBlock x:Name="Hint" Foreground="#52657F" FontSize="13" TextWrapping="Wrap" LineHeight="21" Margin="0,8,0,0"/>
         </StackPanel>
         <StackPanel x:Name="Review" Visibility="Collapsed" Margin="0,16,0,0">
           <Border Background="#F6F8FC" CornerRadius="9" Padding="16,12">
@@ -131,6 +133,12 @@
         <Border x:Name="Alert" Background="#FFF1EE" CornerRadius="7" Margin="0,12,0,0" Padding="12" Visibility="Collapsed">
           <TextBlock x:Name="Problem" TextWrapping="Wrap" Foreground="#A32C19" AutomationProperties.LiveSetting="Assertive"/>
         </Border>
+        <StackPanel x:Name="BackupInfo" Visibility="Collapsed" Margin="0,16,0,0">
+          <TextBlock x:Name="BackupLabel" TextWrapping="Wrap" FontWeight="SemiBold"/>
+          <TextBox x:Name="BackupPath" IsReadOnly="True" IsReadOnlyCaretVisible="True"
+                   FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,0" Padding="8,6"
+                   Background="#F6F8FC" BorderBrush="#DCE3EE" Foreground="#284365"/>
+        </StackPanel>
         <Border x:Name="Guide" Visibility="Collapsed" Background="#F1F6FF" CornerRadius="9" Padding="18" Margin="0,18,0,5">
           <StackPanel>
             <TextBlock x:Name="First" TextWrapping="Wrap"/>

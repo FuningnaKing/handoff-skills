@@ -36,7 +36,7 @@ function parseArgs(argv) {
       } else {
         const key = tok.slice(2);
         const next = argv[i + 1];
-        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite'].includes(key);
+        const boolean = ['plain', 'json', 'copy', 'fix', 'refresh-meta', 'global', 'dry-run', 'no-overwrite', 'no-backup'].includes(key);
         // A quoted Markdown list starts with "- " and belongs to this option.
         const hasValue = boolean ? next === 'false' || next === 'true' : next && !/^-(?!\s)/.test(next);
         if (hasValue) {
@@ -63,9 +63,11 @@ function parseArgs(argv) {
   return { positional, flags, flagNames };
 }
 
-// A typo or missing value must not expand an uninstall to all locations.
-function uninstallTargets({ flags, positional, flagNames }) {
-  if (positional.length) throw new Error('Use --targets to select apps for removal.');
+// A typo or missing value must never expand a selection to all locations.
+function setupTargets(command, { flags, positional, flagNames }) {
+  if (positional.length) throw new Error('Use --targets to select apps.');
+  const switches = ['global', 'dry-run', 'json'];
+  if (command === 'install') switches.push('no-overwrite', 'no-backup');
   const seen = new Set();
   const aliases = new Map([['t', 'targets'], ['target', 'targets'], ['g', 'global']]);
   for (const key of flagNames) {
@@ -73,18 +75,20 @@ function uninstallTargets({ flags, positional, flagNames }) {
     if (seen.has(name)) throw new Error(`Repeated option: --${name}`);
     seen.add(name);
     const value = flags[key];
-    if (['global', 'dry-run', 'json'].includes(name)) {
+    if (switches.includes(name)) {
       if (value !== true && value !== 'true' && !(name === 'json' && value === 'false')) {
         throw new Error(`Invalid value for --${name}`);
       }
     } else if (['targets', 'dir', 'expect'].includes(name)) {
       if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing value for --${name}`);
     } else {
-      throw new Error(`Unknown uninstall option: --${key}`);
+      throw new Error(`Unknown ${command} option: --${key}`);
     }
   }
-  if (seen.has('global') && seen.has('dir')) throw new Error('Use either --global or --dir for removal.');
-  return strFlag(flags, 'targets', 'target', 't')?.split(',');
+  if (seen.has('global') && seen.has('dir')) throw new Error('Use either --global or --dir.');
+  const targets = strFlag(flags, 'targets', 'target', 't')?.split(',').map(t => t.trim().toLowerCase());
+  if (targets && new Set(targets).size !== targets.length) throw new Error('Repeated target.');
+  return targets;
 }
 
 function strFlag(flags, ...keys) {
@@ -112,8 +116,7 @@ function printHelp() {
   console.log(`handoff-skills — Cross-agent /handoff & /pickup skill + deterministic CLI
 
 Quick Usage:
-  handoff-skills install --global --no-overwrite
-                                              Install for this user, keeping existing skills safe
+  handoff-skills install --global              Install or update, backing up changed files
   handoff-skills install [--targets claude,codex,antigravity,cursor,copilot,agents,all]
   handoff-skills snap [slot] [--copy]          List changed or recent files without reading chats
   handoff-skills recover                       Choose a local Claude Code or Codex chat in this project
@@ -133,12 +136,17 @@ Quick Usage:
                                               Remove selected handoff and pickup folders and all contents
                                               Without --targets, require matching copies across all locations
 
+Selecting existing notes:
+  Search results use full-list numbers. Recheck list after updates.
+  Use read name:3 or done name:3 for a note named 3.
+
 Out of AI quota? Run recover in a terminal in your project folder.
   Choose a number, review the excerpt, then type y to save. Press Enter alone to cancel.
   This local command uses no model. Review the saved file before sharing.
 
 Common Options:
   --dry-run                                   Preview installation or removal without writing
+  --no-backup                                 Replace changed skill files without a backup (install)
   --no-overwrite                              Skip identical skills and stop on conflicts (install)
   --dir <path>                                Target directory (recover always uses the current project)
   --title <text>                              Human-readable handoff title
@@ -154,11 +162,11 @@ Common Options:
 
 function printAmbiguous(slots) {
   console.log(`Multiple active handoff slots found (${slots.length}):`);
-  slots.forEach((s, i) => {
+  slots.forEach(s => {
     const br = s.branch ? ` [${s.branch}]` : '';
-    console.log(`  [${i + 1}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
+    console.log(`  [${s.index}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
   });
-  console.log('Pass a slot name or number, e.g.: handoff-skills read 1');
+  console.log('Pass a slot name or number, e.g.: handoff-skills read ' + slots[0].index);
 }
 
 function main() {
@@ -177,13 +185,13 @@ function main() {
   switch (sub) {
     case 'install': {
       const scope = boolFlag(args.flags, 'global', 'g') ? 'global' : 'local';
-      const targetStr = strFlag(args.flags, 'targets', 'target', 't');
-      const targets = targetStr ? targetStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
       let res;
       try {
         res = installSkills({
           scope,
-          targets,
+          targets: setupTargets(sub, args),
+          expected: strFlag(args.flags, 'expect'),
+          backup: !boolFlag(args.flags, 'no-backup'),
           projectDir: cwd,
           dryRun: boolFlag(args.flags, 'dry-run'),
           noOverwrite: boolFlag(args.flags, 'no-overwrite'),
@@ -200,10 +208,13 @@ function main() {
       }
       console.log(res.dryRun
         ? `Preview only (${scope}). No files changed.`
-        : `Installed /handoff & /pickup (${scope}):`);
+        : `Installed /handoff & /pickup v${res.packageVersion} (${scope}):`);
       for (const item of res.installed) {
-        console.log(`  ${item.label.padEnd(40)} -> ${item.baseDir}`);
+        const from = item.version ? ' v' + item.version : '';
+        const backup = item.willBackup && res.dryRun ? ' (with backup)' : '';
+        console.log(`  ${item.label}: ${item.action}${from} -> v${res.packageVersion}${backup}  ${item.baseDir}`);
       }
+      if (res.backupDir) console.log(`Backup folder: ${res.backupDir}`);
       if (!res.dryRun) {
         console.log('\nRestart your coding app and open your project.');
         console.log('In chat, ask for /handoff demo. In a new chat in the same project, ask for /pickup demo.');
@@ -216,7 +227,7 @@ function main() {
       let res;
       try {
         res = uninstallSkills({
-          scope, targets: uninstallTargets(args), projectDir: cwd, dryRun: boolFlag(args.flags, 'dry-run'),
+          scope, targets: setupTargets(sub, args), projectDir: cwd, dryRun: boolFlag(args.flags, 'dry-run'),
           expected: strFlag(args.flags, 'expect'),
         });
       } catch (err) {
@@ -245,11 +256,17 @@ function main() {
         console.log(JSON.stringify(report, null, 2));
         return;
       }
+      console.log(`handoff-skills v${report[0].packageVersion}`);
       console.log('YES = both skills and their scripts are present. Detected folders alone do not confirm loading.');
       for (const row of report) {
-        const g = row.globalInstalled ? 'global:YES' : row.detectedGlobal ? 'global:detected' : 'global:-';
-        const l = row.localInstalled ? 'local:YES' : row.detectedLocal ? 'local:detected' : 'local:-';
-        console.log(`  ${row.target.padEnd(12)} | ${g.padEnd(16)} | ${l.padEnd(15)} | ${row.label}`);
+        const status = (scope, detected) => {
+          const version = row[scope + 'Version'];
+          const state = row[scope + 'Installed'] ? 'YES' : detected ? 'detected' : '-';
+          return `${scope}:${state}${version ? ' v' + version : ''} (${row[scope + 'Action']})`;
+        };
+        const global = status('global', row.detectedGlobal);
+        const local = status('local', row.detectedLocal);
+        console.log(`  ${row.target.padEnd(12)} | ${global.padEnd(36)} | ${local.padEnd(35)} | ${row.label}`);
       }
       return;
     }
@@ -303,9 +320,9 @@ function main() {
         return;
       }
       console.log(`Active handoff slots (${slots.length}):`);
-      slots.forEach((s, i) => {
+      slots.forEach(s => {
         const br = s.branch ? ` [${s.branch}]` : '';
-        console.log(`  [${i + 1}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
+        console.log(`  [${s.index}] ${s.slot} — "${s.title}"${br} (${formatAge(s.updatedMs)}, ~${s.tokensEstimate} tok)`);
       });
       return;
     }
@@ -414,8 +431,12 @@ function main() {
           );
         } else {
           if (safe.count > 0) {
+            const name = resolved.slot.slot;
+            const advice = /^[\p{L}\p{N}_.-]+$/u.test(name)
+              ? `Run "handoff-skills check name:${name} --fix" to clean the file on disk too.`
+              : 'Review the original file on disk for secrets.';
             console.warn(
-              `Safety: redacted ${safe.count} unredacted secret(s) (${safe.types.join(', ')}) before copying. Run "handoff-skills check ${resolved.slot.slot} --fix" to clean the file on disk too.`
+              `Safety: redacted ${safe.count} unredacted secret(s) (${safe.types.join(', ')}) before copying. ${advice}`
             );
           }
           if (ok) console.log(`Copied "${resolved.slot.slot}" (${resolved.slot.mdPath}) to clipboard as plain UTF-8 text.`);
