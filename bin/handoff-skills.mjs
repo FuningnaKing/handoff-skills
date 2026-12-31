@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { runRecovery } from '../src/recovery.mjs';
 import {
   archiveDoneSlot,
   checkHandoffFile,
@@ -114,7 +115,12 @@ Quick Usage:
   handoff-skills install --global --no-overwrite
                                               Install for this user, keeping existing skills safe
   handoff-skills install [--targets claude,codex,antigravity,cursor,copilot,agents,all]
-  handoff-skills snap [slot] [--copy]          Zero-token emergency snapshot + secret redaction
+  handoff-skills snap [slot] [--copy]          List changed or recent files without reading chats
+  handoff-skills recover                       Choose a local Claude Code or Codex chat in this project
+  handoff-skills recover --json                List matching sessions without showing messages
+  handoff-skills recover --preview <id>        Show an excerpt and a confirmation code
+  handoff-skills recover --save <id> --confirm <code>
+                                              Save the reviewed excerpt to a new handoff
   handoff-skills list                          List all active handoff slots
   handoff-skills verify [slot]                 Check if files/branch drifted since handoff
   handoff-skills check [slot] [--fix] [--refresh-meta] [--copy]
@@ -126,10 +132,14 @@ Quick Usage:
   handoff-skills uninstall [--global] [--targets codex,claude] [--dry-run]
                                               Remove matching skills (all locations if omitted)
 
+Out of AI quota? Run recover in a terminal in your project folder.
+  Choose a number, review the excerpt, then type y to save. Press Enter alone to cancel.
+  This local command uses no model. Review the saved file before sharing.
+
 Common Options:
   --dry-run                                   Preview installation or removal without writing
   --no-overwrite                              Skip identical skills and stop on conflicts (install)
-  --dir <path>                                Target workspace directory (default: cwd)
+  --dir <path>                                Target directory (recover always uses the current project)
   --title <text>                              Human-readable handoff title
   --agent <name>                              Source agent label (e.g. claude, codex, antigravity)
   --goal / --verified / --dead-ends / --next  Populate sections directly via CLI
@@ -153,6 +163,7 @@ function printAmbiguous(slots) {
 function main() {
   const [, , rawSub, ...rest] = process.argv;
   const sub = rawSub || 'snap';
+  if (sub === 'recover') return runRecovery(rest);
   if (sub === '-h' || sub === '--help' || sub === 'help') {
     printHelp();
     return;
@@ -444,4 +455,4 @@ function main() {
   }
 }
 
-main();
+await main();

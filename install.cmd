@@ -11,6 +11,7 @@ echo.
 if not exist "%~dp0bin\handoff-skills.mjs" goto extract
 if not exist "%~dp0src\installer.mjs" goto extract
 if not exist "%~dp0src\core.mjs" goto extract
+if not exist "%~dp0src\recovery.mjs" goto extract
 if not exist "%~dp0src\install-windows.ps1" goto extract
 if not exist "%~dp0src\install-windows.xaml" goto extract
 for %%S in (handoff pickup) do (

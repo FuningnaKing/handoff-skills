@@ -45,6 +45,6 @@
   },
   "scripts": {
     "sync": "node scripts/sync-skill-runtime.mjs",
-    "test": "node scripts/sync-skill-runtime.mjs && node --test tests/handoff.test.mjs"
+    "test": "node scripts/sync-skill-runtime.mjs && node --test tests/handoff.test.mjs tests/recovery.test.mjs"
   }
 }

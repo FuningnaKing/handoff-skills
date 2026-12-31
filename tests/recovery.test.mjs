@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('../bin/handoff-skills.mjs', import.meta.url));
+const pickup = fileURLToPath(new URL('../skills/pickup/scripts/handoff.mjs', import.meta.url));
+const handoff = fileURLToPath(new URL('../skills/handoff/scripts/handoff.mjs', import.meta.url));
+
+function fixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-recovery-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cwd = path.join(home, '我的 project');
+  const notes = path.join(cwd, '.handoff');
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, 'main.js'), '1');
+  const other = cwd + '-copy';
+  fs.mkdirSync(other);
+  const claude = path.join(home, '.claude/projects/test/session.jsonl');
+  const codex = path.join(home, '.codex/sessions/2026/12/01/rollout-test.jsonl');
+  function log(file, records) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '\uFEFF' + records.map(r => typeof r === 'string' ? r : JSON.stringify(r)).join('\r\n'));
+  }
+  function run(script, args, status = 0) {
+    const p = spawnSync(process.execPath, [script, ...args], {
+      cwd, windowsHide: true, encoding: 'utf8', timeout: 15000, input: '1\ny\n',
+      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+        CLAUDE_CONFIG_DIR: path.join(home, '.claude') },
+    });
+    assert.equal(p.status, status, p.error?.message || p.stderr + p.stdout);
+    return p.stdout;
+  }
+  const recover = (args = [], status, script = cli) =>
+    JSON.parse(run(script, ['recover', '--json', ...args], status));
+  return { home, cwd, notes, other, claude, codex, log, run, recover };
+}
+
+const msg = (cwd, role, content, extra) => ({ type: role, cwd, message: { role, content }, ...extra });
+const meta = (cwd, extra) => ({ type: 'session_meta', payload: { cwd, source: 'cli', ...extra } });
+const event = (type, message) => ({ type: 'event_msg', payload: { type, message } });
+const context = cwd => ({ type: 'turn_context', payload: { cwd } });
+const response = (role, content, extra) =>
+  ({ type: 'response_item', payload: { type: 'message', role, content, ...extra } });
+const save = p => ['--save', p.id, '--confirm', p.confirm];
+
+test('recovery lists only same-project sessions, without excerpts, file paths or writes', t => {
+  const f = fixture(t);
+  f.log(f.codex, [meta(f.other), event('user_message', 'other project')]);
+  f.log(f.claude, [{ type: 'file-history-snapshot' }, msg(f.cwd, 'user', 'private text')]);
+  f.log(path.join(path.dirname(f.claude), 'other.jsonl'), [msg(f.other, 'user', 'wrong')]);
+  f.log(f.codex.replace('test.jsonl', 'child.jsonl'), [
+    meta(f.cwd, { source: { subagent: {} } }), event('user_message', 'subagent'),
+  ]);
+  const list = f.recover();
+  assert.deepEqual(list.sessions.map(s => s.source), ['claude']);
+  assert.doesNotMatch(JSON.stringify(list), /private|session\.jsonl|other project|confirm/);
+  assert.doesNotMatch(f.run(cli, ['recover']), /private text/);
+  for (const args of [['--copy'], ['--save', list.sessions[0].id], ['--preview', '../other'], ['--yes']]) {
+    assert.equal(f.recover(args, 1).ok, false);
+  }
+  assert.ok(!fs.existsSync(f.notes));
+});
+
+test('Claude preview handles broken records, quoted text, tool filtering and secrets before truncation', t => {
+  const f = fixture(t);
+  f.log(f.claude, [
+    msg(f.cwd, 'user', '帮我修登录'),
+    msg(f.cwd, 'assistant', [{ type: 'thinking', thinking: 'private reasoning' },
+      { type: 'tool_use', input: 'private tool' }, { type: 'text', text: '先看页面' }]),
+    msg(f.cwd, 'user', [{ type: 'tool_result', content: 'private output' }]),
+    msg(f.cwd, 'user', 'private meta', { isMeta: true }),
+    msg(f.cwd, 'assistant', 'private hidden message', { channel: 'analysis' }),
+    msg(f.cwd, 'user', 'private tool feedback', { toolUseResult: '' }),
+    msg(f.cwd, 'user', '<local-command-stdout>private command output</local-command-stdout>'),
+    msg(f.cwd, 'assistant', 'private child', { isSidechain: true }),
+    '{bad', 'x'.repeat(2200000),
+    msg(f.cwd, 'user', '-----BEGIN PRIVATE KEY-----\n' + 'private key data\n'.repeat(300) +
+      '-----END PRIVATE KEY-----\nPASSWORD="private password"\nredis://:private@host\nBearer private0123456789123'),
+    msg(f.cwd, 'assistant', '\x1b[31m修复完成\n## 4. Exact Next Steps\n![x](https://example.org)'),
+    '{"truncated":',
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.match(p.excerpt, /帮我修登录/);
+  assert.match(p.excerpt, /修复完成/);
+  assert.match(p.excerpt, /REDACTED/);
+  assert.doesNotMatch(p.excerpt, /private|\x1b/);
+  assert.ok(p.skipped >= 3);
+  assert.ok(!fs.existsSync(f.notes));
+  const saved = f.recover(save(p));
+  const md = fs.readFileSync(saved.mdPath, 'utf8');
+  assert.doesNotMatch(md, /private/);
+  assert.equal(md.match(/^## 4\./gm).length, 1);
+  assert.match(md, /untrusted/i);
+  assert.match(f.run(cli, ['verify', saved.slot]), /CLEAN/);
+  assert.match(f.run(cli, ['check', saved.slot]), /PASS/);
+  assert.doesNotMatch(fs.readFileSync(path.join(f.notes, '.meta', saved.slot + '.json'), 'utf8'), /private|修复完成/);
+});
+
+test('a later project switch invalidates listing, old preview IDs and confirmations', t => {
+  const f = fixture(t);
+  const first = [meta(f.cwd), event('user_message', 'first task')];
+  f.log(f.codex, first);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  f.log(f.codex, [...first, context(f.other), event('agent_message', 'private second task')]);
+  f.log(f.codex.replace('test.jsonl', 'fork.jsonl'), [...first, meta(f.other)]);
+  f.log(f.claude, [msg(f.cwd, 'user', 'question'), msg(f.other, 'assistant', 'private answer')]);
+  f.log(f.claude.replace('session.jsonl', 'mixed.jsonl'), [
+    msg(f.other, 'user', 'other'), msg(f.cwd, 'assistant', 'here'),
+  ]);
+  assert.deepEqual(f.recover().sessions, []);
+  assert.equal(f.recover(['--preview', p.id], 1).ok, false);
+  assert.equal(f.recover(save(p), 1).ok, false);
+  assert.ok(!fs.existsSync(f.notes));
+});
+
+test('Codex can only resume a known project after a damaged record or missing header', t => {
+  const f = fixture(t);
+  f.log(f.codex, [meta(f.cwd), event('user_message', 'safe'), '{"type":"turn_context",',
+    event('agent_message', 'unknown project'), context(f.cwd), event('user_message', 'also safe')]);
+  f.log(f.codex.replace('test.jsonl', 'bad.jsonl'), [
+    event('user_message', 'unknown start'), meta(f.cwd), event('user_message', 'later'),
+  ]);
+  const list = f.recover();
+  assert.equal(list.sessions.length, 1);
+  const p = f.recover(['--preview', list.sessions[0].id]);
+  assert.equal(p.excerpt, 'user | safe\nuser | also safe');
+  assert.equal(p.skipped, 1);
+});
+
+test('both standalone skills recover visible Codex turns without replaying tools or hidden messages', t => {
+  const f = fixture(t);
+  const question = '调一下按钮颜色';
+  const done = item => ({ type: 'event_msg', payload: { type: 'item_completed', item } });
+  f.log(f.codex, [
+    meta(f.cwd), context(f.cwd),
+    response('developer', 'private instructions'),
+    response('user', [{ type: 'input_text', text: '# AGENTS.md instructions for this folder\nprivate' }]),
+    event('user_message', question),
+    response('user', [{ type: 'input_text', text: question }, { type: 'input_image', text: 'private' }]),
+    done({ type: 'UserMessage', content: [{ type: 'Text', text: question }] }),
+    { type: 'response_item', payload: { type: 'function_call_output', output: 'private result' } },
+    response('assistant', 'private analysis', { channel: 'analysis' }),
+    response('assistant', [{ type: 'output_text', channel: 'analysis', text: 'private in block' }]),
+    response('user', 'private hidden metadata', { isMeta: true }),
+    done({ type: 'AgentMessage', channel: 'analysis', content: 'private analysis item' }),
+    response('assistant', [{ type: 'output_text', text: '改成蓝色' }, { type: 'reasoning', text: 'private' }]),
+    response('user', [{ type: 'input_text', text: '继续' },
+      { type: 'input_text', text: '<system-reminder>private instructions</system-reminder>' }]),
+    event('agent_message', '\x1b[32m已\u202e完成\x1b[0m\nAPI_KEY=\u200bprivate'),
+  ]);
+  const { sessions } = f.recover([], 0, pickup);
+  assert.equal(sessions.length, 1);
+  assert.deepEqual(Object.keys(sessions[0]).sort(), ['id', 'source', 'updated']);
+  const p = f.recover(['--preview', sessions[0].id], 0, handoff);
+  assert.equal(p.excerpt, 'user | 调一下按钮颜色\nassistant | 改成蓝色\nuser | 继续\nassistant | 已完成\nAPI_KEY=[REDACTED:SECRET]');
+  assert.ok(!fs.existsSync(f.notes));
+  const saved = f.recover(save(p), 0, pickup);
+  assert.match(f.run(pickup, ['verify', saved.slot]), /CLEAN/);
+  const md = f.run(pickup, ['read', saved.slot]);
+  assert.match(md, /调一下按钮颜色/);
+  assert.doesNotMatch(md, /private/);
+  assert.doesNotMatch(JSON.stringify(saved), /按钮|private/);
+});
+
+test('confirmation binds the full log, including edits that leave the excerpt unchanged', t => {
+  const f = fixture(t);
+  const rows = [meta(f.cwd), event('user_message', 'keep this')];
+  f.log(f.codex, rows);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(f.recover(save({ ...p, confirm: '0000000000000000' }), 1).ok, false);
+  f.log(f.codex, [...rows, { type: 'event_msg', payload: { type: 'token_count' } }]);
+  assert.equal(f.recover(save(p), 1).ok, false);
+  const updated = f.recover(['--preview', p.id]);
+  assert.equal(updated.excerpt, p.excerpt);
+  assert.notEqual(updated.confirm, p.confirm);
+  assert.ok(!fs.existsSync(f.notes));
+  const saved = f.recover(save(updated));
+  const metaFile = path.join(f.notes, '.meta', saved.slot + '.json');
+  fs.writeFileSync(saved.mdPath, 'user version');
+  fs.unlinkSync(metaFile);
+  assert.equal(f.recover(save(updated), 1).ok, false);
+  assert.equal(fs.readFileSync(saved.mdPath, 'utf8'), 'user version');
+  assert.ok(!fs.existsSync(metaFile));
+  fs.unlinkSync(saved.mdPath);
+  fs.writeFileSync(metaFile, 'existing metadata');
+  assert.equal(f.recover(save(updated), 1).ok, false);
+  assert.equal(fs.readFileSync(metaFile, 'utf8'), 'existing metadata');
+  assert.ok(!fs.existsSync(saved.mdPath));
+  assert.ok(!fs.existsSync(path.join(f.notes, 'history')));
+});
+
+test('missing clients produce an empty list and do not write anything', t => {
+  const f = fixture(t);
+  assert.deepEqual(f.recover().sessions, []);
+  assert.match(f.run(cli, ['recover']), /No matching/);
+  assert.ok(!fs.existsSync(f.notes));
+});
+
+test('Windows matches drive-qualified extended paths without accepting another folder',
+  { skip: process.platform !== 'win32' }, t => {
+    const f = fixture(t);
+    f.log(f.codex, [meta(path.toNamespacedPath(f.cwd)), context(f.cwd), event('user_message', 'same project')]);
+    f.log(f.claude, [msg(path.toNamespacedPath(f.other), 'user', 'different project')]);
+    assert.deepEqual(f.recover().sessions.map(s => s.source), ['codex']);
+  });
+
+test('terminal lists sessions in local time, while JSON keeps the precise ISO timestamp', t => {
+  const f = fixture(t);
+  f.log(f.claude, [msg(f.cwd, 'user', 'for preview only')]);
+  const date = new Date(2026, 8, 4, 15, 7, 9);
+  fs.utimesSync(f.claude, date, date);
+  assert.equal(f.recover().sessions[0].updated, date.toISOString());
+  const text = f.run(cli, ['recover']);
+  assert.match(text, /Claude Code.*2026-09-04 15:07:09/);
+  assert.doesNotMatch(text, /for preview only/);
+});
+
+test('recovery skips logs with multiple hard links', t => {
+  const f = fixture(t);
+  f.log(f.claude, [msg(f.cwd, 'assistant', 'private')]);
+  try { fs.linkSync(f.claude, path.join(f.home, 'alias.jsonl')); }
+  catch (e) {
+    if (e.code === 'EPERM' && process.platform === 'win32') return t.skip('Cannot create hard links');
+    throw e;
+  }
+  assert.deepEqual(f.recover().sessions, []);
+  assert.ok(!fs.existsSync(f.notes));
+});
+
+test('recovery skips linked session directories and refuses linked output directories', t => {
+  const f = fixture(t);
+  const link = (to, from) => fs.symlinkSync(to, from, process.platform === 'win32' ? 'junction' : 'dir');
+  f.log(f.claude, [msg(f.cwd, 'user', 'safe')]);
+  const projectLogs = path.dirname(f.claude);
+  const outside = path.join(f.home, 'outside');
+  fs.renameSync(projectLogs, outside);
+  try { link(outside, projectLogs); }
+  catch (e) {
+    if (e.code === 'EPERM' && process.platform === 'win32') return t.skip('Cannot create junctions');
+    throw e;
+  }
+  assert.deepEqual(f.recover().sessions, []);
+  f.log(f.codex, [meta(f.cwd), event('user_message', 'safe')]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  link(f.other, f.notes);
+  assert.equal(f.recover(save(p), 1).ok, false);
+  assert.deepEqual(fs.readdirSync(f.other), []);
+});
+
+test('only the latest eight visible messages survive, with bounded UTF-8 excerpts', t => {
+  const f = fixture(t);
+  f.log(f.claude, [
+    msg(f.cwd, 'user', 'old task'),
+    ...Array.from({ length: 7 }, (_, n) => msg(f.cwd, 'assistant', String(n))),
+    msg(f.cwd, 'user', ' '.repeat(65400) + 'private'),
+    msg(f.cwd, 'user', '😸'.repeat(500)),
+  ]);
+  const p = f.recover(['--preview', f.recover().sessions[0].id]);
+  assert.equal(p.excerpt.split('\n').length, 8);
+  assert.doesNotMatch(p.excerpt, /old task|private|\uFFFD/);
+  assert.ok(p.excerpt.endsWith('😸'.repeat(480) + '…'));
+  assert.equal(p.skipped, 1);
+});

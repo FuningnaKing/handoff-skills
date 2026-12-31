@@ -348,7 +348,7 @@ function scanWorkspaceFiles(rootDir, coverage) {
   return found;
 }
 
-function findGitRoot(cwd) {
+export function findGitRoot(cwd) {
   const top = runGit(cwd, ['rev-parse', '--show-toplevel']);
   return top.ok && top.stdout ? path.resolve(top.stdout.replace(/\n$/, '')) : null;
 }
@@ -525,6 +525,33 @@ export function atomicWriteFile(filePath, content) {
   );
   fs.writeFileSync(tmpPath, content, 'utf8');
   fs.renameSync(tmpPath, filePath);
+}
+
+// Recovery must never replace an existing slot (even an orphaned sidecar).
+// Publish the Markdown last, so a reader cannot see a note without metadata.
+function createExclusiveSlot(paths, markdown, metadata) {
+  for (const dir of [paths.dir, paths.metaDir]) {
+    try { fs.mkdirSync(dir, { mode: 0o700 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe handoff directory.');
+  }
+  const created = [];
+  try {
+    for (const [file, data] of [[paths.metaPath, metadata], [paths.mdPath, markdown]]) {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try {
+        created.push([file, fs.fstatSync(fd, { bigint: true })]);
+        fs.writeFileSync(fd, data, 'utf8');
+      } finally { fs.closeSync(fd); }
+    }
+  } catch (error) {
+    for (const [file, before] of created.reverse()) {
+      const after = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (after?.ino === before.ino && after.dev === before.dev) fs.unlinkSync(file);
+    }
+    throw error;
+  }
 }
 
 function formatArchiveStamp(date = new Date()) {
@@ -713,9 +740,6 @@ export function createOrUpdateHandoff(options = {}) {
     });
   }
 
-  const archivedPath = archiveExistingSlot(paths, now);
-  atomicWriteFile(paths.mdPath, redactedResult.text);
-
   const summary = redactionSummary(redactedResult, safeTitle, safeAgent);
   const meta = {
     slot,
@@ -726,7 +750,15 @@ export function createOrUpdateHandoff(options = {}) {
     tokensEstimate: estimateTokens(redactedResult.text),
     secretsRedacted: summary.count,
   };
-  atomicWriteFile(paths.metaPath, JSON.stringify(meta, null, 2) + '\n');
+  const metadata = JSON.stringify(meta, null, 2) + '\n';
+  let archivedPath = null;
+  if (options.createOnly) {
+    createExclusiveSlot(paths, redactedResult.text, metadata);
+  } else {
+    archivedPath = archiveExistingSlot(paths, now);
+    atomicWriteFile(paths.mdPath, redactedResult.text);
+    atomicWriteFile(paths.metaPath, metadata);
+  }
 
   const excludedAdded = snap.vcs === 'git' ? ensureGitExclude(workspaceRoot) : false;
 

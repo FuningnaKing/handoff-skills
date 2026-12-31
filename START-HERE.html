@@ -180,12 +180,24 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
     <h2>常见问题</h2>
     <details id="rescue">
       <summary>AI 突然没额度了，来不及交接怎么办？</summary>
-      <p>有交接单就直接让新 AI 读。没有交接单，但新 AI 能打开项目？告诉它你在做什么，让它先看相关文件。</p>
-      <p><strong>现在用不了 AI，想先记下项目现状？</strong>下面的 <code>snap</code> 就是做这件事的。它在电脑上运行，不消耗 AI 额度。它能列出部分改动过的文件名，没有 Git 也能列出最近保存的文件名。它看不到聊天记录或没存盘的编辑，也不会备份代码。</p>
-      <p><b>① 先保存手头的文件。</b> 确认已按<a href="#install">上面的步骤</a>安装 Node.js 和技能。打开<strong>你自己项目的最外层文件夹</strong>，也就是平时在 AI 里打开的那个文件夹。安装包可以关掉。</p>
-      <p><b>② 选自己的系统，只执行对应的一行。</b></p>
-      <p><b>Windows</b>　点击项目文件夹顶部的地址栏，输入 <code>cmd</code>，按回车。选一个你装过技能的位置，把下方命令粘贴到命令提示符里，再按回车。</p>
-      <p id="rescue-picker" hidden><label>安装位置　
+      <p>有交接单就让新 AI 直接读。没来得及保存？如果之前用的是 <strong>Claude Code 或 Codex</strong>，可以试着找回这台电脑上保留的聊天。</p>
+      <p><b>还能用另一个 AI</b>　打开同一个项目，在新对话里发这句。</p>
+      <div class="line bubble"><span>请用 /pickup 找回上次聊天。先列出这个项目的本机会话，让我选一条预览，等我确认后再存。</span></div>
+      <p class="small">普通的 <code>/pickup</code> 不会自动查聊天。选中后，聊天节选会进入新 AI 的对话，可能消耗它的额度。想自己先看，按下面的步骤操作。</p>
+      <p><b>没有 AI 额度也能做</b>　以下操作在本机运行，不调用模型，不上传记录。</p>
+      <p><b>① 打开项目。</b> 确认已<a href="#install">安装 Node.js 和技能</a>，保存手头的文件。打开<strong>你自己项目的最外层文件夹</strong>，也就是平时在 AI 里打开的那个文件夹。</p>
+      <p id="rescue-mode-picker" hidden><label><b>② 你想做什么？</b>　
+        <select id="rescue-mode">
+          <option value="recover">找回聊天节选</option>
+          <option value="snap rescue">只记录文件现状</option>
+        </select>
+      </label></p>
+      <p id="rescue-chat-info">从本机 Claude Code 和 Codex 的记录中，列出当前项目最近的会话。先选一条预览，确认后才会新建交接单。</p>
+      <p id="rescue-files-info" hidden>不读聊天。运行后直接记录部分改动过或最近保存的文件名。它不会备份代码，也看不到没存盘的编辑。</p>
+      <noscript>② 下方默认找回聊天，Windows 以 Codex 为例。只记录文件现状时，将命令末尾的 recover 换成 snap rescue，生成 .handoff/rescue.md。</noscript>
+      <p><b>③ 只运行自己系统对应的一行。</b> 复制后粘贴到终端，按回车。</p>
+      <p><b>Windows</b>　点击项目文件夹顶部的地址栏，输入 <code>cmd</code>，按回车。选一个你安装过技能的位置。</p>
+      <p id="rescue-picker" hidden><label>技能安装位置　
         <select id="rescue-target">
           <option value=".codex">OpenAI Codex</option>
           <option value=".claude">Claude Code</option>
@@ -195,13 +207,20 @@ footer{font-size:14px;color:var(--soft);padding:0 0 32px}
           <option value=".agents">共享目录（OpenCode / Codex）</option>
         </select>
       </label></p>
-      <noscript>以下命令以 OpenAI Codex 为例。使用其他客户端时，请将 .codex 换成对应的目录。</noscript>
-      <div class="line bubble"><code id="rescue-command" aria-live="polite">node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue</code></div>
-      <p><b>macOS / Linux</b>　在项目文件夹中打开终端，粘贴这一行并按回车。</p>
-      <div class="line bubble"><code>node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue</code></div>
-      <p>看到 <code>Handoff saved</code> 和项目里的 <code>.handoff/rescue.md</code> 路径就成功了。<code>rescue</code> 是这份应急记录的名字。重复运行会把同名旧版放进 <code>.handoff/history/</code>。提示 <code>Cannot find module</code> 时，检查命令中的安装位置是否选对。</p>
-      <p><b>③ 等能用 AI 时，在同一项目的新对话里补上目标。</b> 把「排查登录失败」换成自己的任务。用网页版时，先检查并附上 <code>rescue.md</code>。</p>
-      <div class="line bubble"><span>请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。</span></div>
+      <div class="line bubble"><code id="rescue-command" aria-live="polite">node "%USERPROFILE%\.codex\skills\pickup\scripts\handoff.mjs" recover</code></div>
+      <p><b>macOS / Linux</b>　在项目文件夹中打开终端。下面这行适用于默认安装的共享目录。</p>
+      <div class="line bubble"><code id="rescue-unix" aria-live="polite">node "$HOME/.agents/skills/pickup/scripts/handoff.mjs" recover</code></div>
+      <div id="rescue-chat-steps">
+        <p><b>④ 选聊天，检查预览。</b> 按客户端和本地时间挑一条，输入编号，按回车。最多显示最近 8 条可见消息，长消息会截短。确认无误后输入 <code>y</code> 再回车。直接回车可取消。</p>
+        <p>看到 <code>交接单已保存</code> 后，将下一行从 <code>/pickup</code> 开始的完整指令发到同一项目的新对话。交接单记录的是恢复时的文件现状。自动脱敏可能有遗漏，分享前请检查文件。</p>
+        <p class="small">没找到？确认打开了原来的项目文件夹。记录已清除、项目换了位置或格式不支持时，回到第 ② 步选「只记录文件现状」。</p>
+      </div>
+      <div id="rescue-files-steps" hidden>
+        <p><b>④ 确认保存。</b> 看到 <code>Handoff saved</code> 和项目里的 <code>.handoff/rescue.md</code> 路径就成功了。重复运行会把同名旧版放进 <code>.handoff/history/</code>。</p>
+        <p>等能用 AI 时，在同一项目的新对话里补上目标。把「排查登录失败」换成自己的任务。用网页版时，先检查并附上 <code>rescue.md</code>。</p>
+        <div class="line bubble"><span>请读 .handoff/rescue.md。我在排查登录失败，帮我看看相关文件，建议下一步怎么做。先别改代码。</span></div>
+      </div>
+      <p class="small">提示 <code>Cannot find module</code>？检查技能安装位置。提示不认识 <code>recover</code>？可能还在使用旧版技能，参照<a href="#install">安装步骤</a>更新。</p>
     </details>
     <details id="uninstall">
       <summary>怎么卸载技能？以前的交接单会丢吗？</summary>
@@ -272,13 +291,24 @@ selectOS(choices[/Mac|Linux/i.test(navigator.platform) ? 1 : 0]);
 tabs.hidden = false;
 
 const target = document.getElementById('rescue-target');
+const mode = document.getElementById('rescue-mode');
 const command = document.getElementById('rescue-command');
+const unixCommand = document.getElementById('rescue-unix');
 const codexExample = command.textContent;
+const unixExample = unixCommand.textContent;
 function updateRescueCommand() {
-  command.textContent = codexExample.replace('.codex', target.value);
+  const chat = mode.value === 'recover';
+  command.textContent = codexExample.replace('.codex', target.value).replace(/recover$/, mode.value);
+  unixCommand.textContent = unixExample.replace(/recover$/, mode.value);
+  for (const part of ['info', 'steps']) {
+    document.getElementById('rescue-chat-' + part).hidden = !chat;
+    document.getElementById('rescue-files-' + part).hidden = chat;
+  }
 }
 target.addEventListener('change', updateRescueCommand);
+mode.addEventListener('change', updateRescueCommand);
 updateRescueCommand();
+document.getElementById('rescue-mode-picker').hidden = false;
 document.getElementById('rescue-picker').hidden = false;
 
 for (const box of document.querySelectorAll('.bubble')) {

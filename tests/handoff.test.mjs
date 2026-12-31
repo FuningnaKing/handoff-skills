@@ -981,6 +981,10 @@ test('Windows installer checks prerequisites, honors selections and protects exi
     for (const item of ['bin', 'src', 'skills']) {
       fs.cpSync(path.join(src, item), path.join(cwd, item), { recursive: true });
     }
+    const recovery = path.join(cwd, 'src', 'recovery.mjs');
+    fs.renameSync(recovery, recovery + '.missing');
+    assert.match(run({ ...env, PATH: system32 }).stdout, /Extract the entire ZIP/);
+    fs.renameSync(recovery + '.missing', recovery);
     const missing = run({ ...env, PATH: system32 });
     assert.equal(missing.status, 1);
     assert.match(missing.stdout, /Install Node.js LTS/);

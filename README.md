@@ -83,9 +83,17 @@ A file alone cannot trigger pickup or verify changes on your computer. Keep `.me
 <details>
 <summary><strong>What if I hit a chat limit before saving a handoff?</strong></summary>
 
-Already have a note? Ask the new agent to read it. If you have no note but another agent can open the project, tell it your goal and ask it to inspect the relevant files.
+Already have a note? Ask the new agent to read it. If you missed the handoff, you can look for recent **Claude Code or Codex** chats saved on this computer.
 
-**If you can’t reach an agent and want to record the project now**, use the steps below. The `snap` command records local project details without calling an AI. It can list some changed files or, outside Git, recently saved files. It can’t recover chat history or unsaved edits, and it doesn’t back up your code.
+**If another agent is available**, open the same project in a new chat and send this message.
+
+```text
+Use /pickup to find my last local chat for this project. List sessions first. Let me choose one to preview and wait for my confirmation before saving.
+```
+
+Ordinary `/pickup` never searches chats automatically. Selecting a session brings an excerpt into the new AI chat, which may use its quota. To review privately, use the terminal instead.
+
+**Out of AI quota?** The terminal commands below run locally without calling a model, uploading chat logs or changing your clipboard.
 
 These steps require Node.js and the installed skills. Save your edits and open **your own project folder**, the one you normally open in your coding app. You can close the installer folder.
 
@@ -94,7 +102,7 @@ These steps require Node.js and the installed skills. Save your edits and open *
 Type `cmd` in the folder’s address bar and press Enter. The example below assumes you selected **OpenAI Codex**. For another app, replace `.codex` with the matching folder in [Skill locations](#skill-locations), such as `.claude` or `.gemini\config`. Paste the command in Command Prompt and press Enter.
 
 ```bat
-node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue
+node "%USERPROFILE%\.codex\skills\pickup\scripts\handoff.mjs" recover
 ```
 
 **macOS / Linux**
@@ -102,10 +110,16 @@ node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue
 Open a terminal in your project folder. Paste this line and press Enter.
 
 ```bash
-node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
+node "$HOME/.agents/skills/pickup/scripts/handoff.mjs" recover
 ```
 
-Look for `Handoff saved` and the path to `.handoff/rescue.md` in your project. The note is named `rescue`. Repeating this command archives the previous note of that name in `.handoff/history/`.
+1. **Choose a chat** by app and update time. Enter its number or press Enter alone to cancel.
+2. **Review the preview** of up to eight recent visible messages. Long messages are shortened. Type `y` and press Enter to save, or press Enter alone to cancel.
+3. **Resume** by sending the full `/pickup recovered-…` command printed after `Handoff saved` in a new chat in the same project. For web chat, review and attach the saved Markdown file.
+
+The tool checks local logs for both clients and lists up to 20 sessions matching the project directory. Moved folders, missing logs or unsupported formats may leave no matches. The new note contains a short excerpt and a workspace snapshot taken at recovery time. It cannot reconstruct the whole conversation or verify past file states. Automatic redaction can miss private details. Review before sharing.
+
+**Only need a record of project files, or no chats matched?** Replace the final `recover` in the command above with `snap rescue`. This lists some changed or recently saved files without reading chats. It cannot back up code or capture unsaved edits. Look for `.handoff/rescue.md` in the output. Repeating the command archives the previous note of that name in `.handoff/history/`.
 
 When an agent is available, open the same project in a new chat. Replace the login issue in this example with your own goal.
 
@@ -159,6 +173,8 @@ Check the paths, then run the command again without `--dry-run` and restart the 
 ```bash
 handoff-skills doctor                        # Check which locations contain both skills
 handoff-skills snap auth-fix                 # Record project details, leaving task context blank
+handoff-skills recover                       # Choose, preview and confirm a local chat excerpt
+handoff-skills recover --json                # List matching sessions without message text
 handoff-skills list                          # List active handoffs
 handoff-skills verify auth-fix               # Check for changes since the handoff
 handoff-skills check auth-fix                # Audit secrets, sections and token budget

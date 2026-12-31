@@ -81,25 +81,39 @@ node bin/handoff-skills.mjs install --global --no-overwrite
 <details>
 <summary><strong>AI 突然没额度了，来不及交接怎么办？</strong></summary>
 
-有交接单就直接让新 AI 读。没有交接单，但新 AI 已经能打开项目？告诉它你在做什么，让它先检查相关文件。
+有交接单就让新 AI 直接读。没有交接单，想找回上次聊到哪了？如果之前用的是 **Claude Code 或 Codex**，可以从这台电脑上保留的聊天记录里找。
 
-**如果现在用不了 AI，想先记下项目现状**，可以用下面的应急方法。`snap` 就是「记下项目现在的样子」。它在电脑上运行，不消耗 AI 额度。它能列出部分改动过的文件名，没有 Git 也能列出最近保存的文件。它看不到聊天记录或没存盘的编辑，也不会备份代码。
+**还能用另一个 AI**，在同一项目里开新对话，发这句。
+
+```text
+请用 /pickup 找回上次聊天。先列出这个项目的本机会话，让我选一条预览，等我确认后再存。
+```
+
+普通的 `/pickup` 不会自动查聊天。选中后，节选会进入新 AI 的对话，可能消耗它的额度。想先自己看，用下面的终端方法。
+
+**现在没有 AI 额度**，也可以自己在本机操作。下面的命令不会调用模型、上传记录或改动剪贴板。
 
 装好 Node.js 和技能后，先保存手头的文件，打开**你自己项目的最外层文件夹**，例如平时在 AI 里打开的那个文件夹。安装包可以关掉。
 
 **Windows**　点击文件夹顶部的地址栏，输入 `cmd`，按回车。下例适用于安装时勾选了 **OpenAI Codex** 的用户。装到了别处？双击解压目录里的 `START-HERE.html`，点「来不及交接怎么办？」，选你安装过的客户端，复制对应命令。粘贴到命令提示符，按回车。
 
 ```bat
-node "%USERPROFILE%\.codex\skills\handoff\scripts\handoff.mjs" snap rescue
+node "%USERPROFILE%\.codex\skills\pickup\scripts\handoff.mjs" recover
 ```
 
 **macOS / Linux**　在项目文件夹中打开终端，粘贴这一行并按回车。
 
 ```bash
-node "$HOME/.agents/skills/handoff/scripts/handoff.mjs" snap rescue
+node "$HOME/.agents/skills/pickup/scripts/handoff.mjs" recover
 ```
 
-看到 `Handoff saved` 和项目里的 `.handoff/rescue.md` 路径就成功了。`rescue` 是这份应急记录的名字。重复运行会把同名旧版放进 `.handoff/history/`。
+1. **选聊天**。按客户端和更新时间挑一条，输入编号，按回车。直接回车可取消。
+2. **看预览**。最多保留最近 8 条可见消息，长消息会截短。确认内容和隐私无误，输入 `y` 再回车。直接回车不会保存。
+3. **接着做**。看到 `Handoff saved` 后，把下一行的 `/pickup recovered-…` 完整指令发到同一项目的新对话。网页版 AI 可以接收你检查过的 `.md` 附件。
+
+工具会在本机检查两种客户端的日志，按项目目录匹配，最多列出 20 条会话。目录变过、记录缺失或格式不支持时，可能找不到。它只保存聊天节选和恢复时的项目现状，无法还原完整对话或核实当时的代码。自动脱敏可能漏掉私人信息，分享前请检查。
+
+**只想记下文件现状，或没有匹配的聊天？** 把上方命令最后的 `recover` 换成 `snap rescue`。它会列出部分改动过或最近保存的文件名，不读取聊天，也不会备份代码或未保存的编辑。成功后会显示 `.handoff/rescue.md`，重复运行会把同名旧版放进 `.handoff/history/`。
 
 等能用 AI 时，在同一个项目的新对话里补上任务目标。把下面的「排查登录失败」换成自己的任务。
 
@@ -152,6 +166,8 @@ node bin/handoff-skills.mjs uninstall --global --targets codex --dry-run
 
 ```bash
 handoff-skills doctor                        # 检查各位置的技能文件是否齐全
+handoff-skills recover                       # 在项目里选一段本机聊天，预览后确认保存
+handoff-skills recover --json                # 只列出匹配的会话信息，不显示正文
 handoff-skills snap auth-fix                 # 记下项目现状，任务背景留空
 handoff-skills list                          # 列出还没归档的交接单
 handoff-skills verify auth-fix               # 检查交接后哪些文件变了
