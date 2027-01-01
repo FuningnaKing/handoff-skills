@@ -648,6 +648,141 @@ test('redaction handles Chinese punctuation and sensitive URL parameters without
   assert.equal(redactSecrets(safe).text, safe);
 });
 
+test('redaction covers encoded parameter names, Chinese labels and adjacent Markdown', () => {
+  for (const key of ['api%5Fkey', '%74oken', 'access%2Dtoken', '%E5%AF%86%E7%A0%81', 'api+key']) {
+    const prefix = 'https://example.test/?bad%ZZ=x&amp;' + key + '=';
+    const result = redactSecrets(prefix + 'DemoSecret&view=1#tab');
+    assert.equal(result.text, prefix + '[REDACTED:SECRET]&view=1#tab');
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const line of ['标题：**密码**：DemoSecret', '标题：**密码：** DemoSecret',
+    '提示：**API_KEY**=DemoSecret', '请注意，密码是：DemoSecret', '请把数据库密码改为：DemoSecret',
+    '访问令牌设置为：DemoSecret', '密钥为：DemoSecret']) {
+    const result = redactSecrets(line);
+    assert.equal(result.text, line.replace('DemoSecret', '[REDACTED:SECRET]'));
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const safe of ['https://e.test/?token%5Fcount=2&bad%ZZ=3', '标题：**注意**：继续', '密码是否有效：否']) {
+    assert.equal(redactSecrets(safe).text, safe);
+  }
+});
+
+test('redaction treats explicit JSON authorization values as a complete credential', () => {
+  for (const value of ['DemoSecret', ['Basic DemoSecret'], { nested: 'DemoSecret' },
+    'Bearer abc DemoSecret', 'Basic abc, DemoSecret', 'Custom DemoSecret', 918273645]) {
+    for (const indent of [0, 2]) {
+      const headers = { Authorization: value, 'Content-Type': 'text/plain' };
+      const result = redactSecrets(JSON.stringify({ headers, version: 2 }, null, indent));
+      assert.doesNotMatch(result.text, /DemoSecret|918273645/);
+      const log = JSON.parse(result.text);
+      assert.equal(log.version, 2);
+      assert.equal(log.headers['Content-Type'], 'text/plain');
+      assert.equal(redactSecrets(result.text).count, 0);
+    }
+  }
+  for (const safe of ['Basic <your-credentials>', 'Bearer ${MY_TOKEN}', '<your-token>', '[REDACTED:SECRET]', null, '']) {
+    const log = JSON.stringify({ Authorization: safe });
+    assert.deepEqual(redactSecrets(log), { text: log, count: 0, types: [] });
+  }
+});
+
+test('redaction scopes name/value header pairs to their own JSON objects', () => {
+  const headers = [
+    { name: 'Authorization', value: 'Bearer DemoSecret', comment: 'keep' },
+    { name: 'Accept', value: 'text/plain' },
+    { value: 'DemoSecret', name: 'proxy-authorization' },
+    { name: 'authorization', info: { value: 'keep' }, value: ['Basic DemoSecret'] },
+    { key: 'Authorization', value: 'Basic DemoSecret' },
+  ];
+  for (const indent of [0, 2]) {
+    const log = JSON.stringify({ headers, value: 'outer' }, null, indent);
+    for (const input of [log, JSON.stringify({ msg: log })]) {
+      const result = redactSecrets(input);
+      assert.doesNotMatch(result.text, /DemoSecret/);
+      const parsed = JSON.parse(result.text);
+      const data = parsed.msg ? JSON.parse(parsed.msg) : parsed;
+      assert.equal(data.value, 'outer');
+      assert.deepEqual(data.headers[1], headers[1]);
+      assert.equal(data.headers[0].comment, 'keep');
+      assert.equal(data.headers[3].info.value, 'keep');
+      assert.equal(redactSecrets(result.text).count, 0);
+    }
+  }
+});
+
+test('redaction handles multiline JSON in Markdown quotes during reads and check --fix', t => {
+  const cwd = workspace(t);
+  const { mdPath } = createOrUpdateHandoff({ cwd, slot: 'quoted', goal: 'Review' });
+  for (const key of ['password', 'Authorization']) {
+    for (const value of [['DemoSecret'], { inner: 'DemoSecret' }, 'DemoSecret']) {
+      const json = JSON.stringify({ [key]: value, keep: '中文' }, null, 2);
+      const input = json.replace(/^/gm, '> ');
+      fs.writeFileSync(mdPath, input);
+      const result = readHandoffContent(mdPath);
+      assert.doesNotMatch(result.text, /DemoSecret/);
+      assert.equal(JSON.parse(result.text.replace(/^> /gm, '')).keep, '中文');
+      assert.equal(checkHandoffFile(cwd, 'quoted').ok, false);
+      checkHandoffFile(cwd, 'quoted', { fix: true });
+      assert.equal(fs.readFileSync(mdPath, 'utf8'), result.text);
+      assert.equal(redactSecrets(result.text).count, 0);
+    }
+  }
+});
+
+test('redaction respects curl header argument boundaries and escaped quotes', () => {
+  for (const [open, header, close] of [
+    ['"', 'Proxy-Authorization: Custom DemoSecret', '"'],
+    ["'", 'Authorization: Digest username="demo", response="DemoSecret"', "'"],
+    ["'", 'Authorization: Bearer abc DemoSecret', "'"],
+    ['"', 'Authorization: Custom a\\"DemoSecret', '"'],
+    ['"', 'Authorization: Custom DemoSecret', '"'],
+  ]) {
+    const tail = close + ' -H "Accept: text/plain" https://example.test';
+    const result = redactSecrets('curl -H ' + open + header + tail);
+    assert.doesNotMatch(result.text, /DemoSecret/);
+    assert.ok(result.text.endsWith(tail), result.text);
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+});
+
+test('redaction still handles namespaced JSON authorization keys', () => {
+  for (const key of ['X-Authorization', 'headers.Authorization', 'proxyAuthorization']) {
+    const input = JSON.stringify({ [key]: 'Basic DemoSecret', keep: 42 });
+    const result = redactSecrets(input);
+    assert.deepEqual(JSON.parse(result.text), { [key]: 'Basic [REDACTED:AUTH_CREDENTIAL]', keep: 42 });
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+});
+
+test('redaction masks Markdown and folded authorization headers without losing their layout', () => {
+  for (const label of ['**Authorization**: ', '**Authorization:** ', '`Authorization`：',
+    '**Proxy-Authorization：** ', 'Authorization:\n  ', '> Authorization:\r\n>   ']) {
+    const result = redactSecrets(label + 'Bearer DemoSecret，继续');
+    assert.equal(result.text, label + 'Bearer [REDACTED:BEARER_TOKEN]，继续');
+    assert.equal(redactSecrets(result.text).count, 0);
+    assert.equal(redactSecrets(label + 'Basic <your-token>').text, label + 'Basic <your-token>');
+  }
+  for (const value of ['abc DemoSecret', 'Abcdefgh1234567890 DemoSecret', '\n  DemoSecret', '\r\n>   DemoSecret']) {
+    const result = redactSecrets('Authorization: Bearer ' + value + '\nDone');
+    assert.doesNotMatch(result.text, /DemoSecret/);
+    assert.ok(result.text.endsWith('\nDone'));
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const [value, expected] of [
+    ['"DemoSecret" next', '"[REDACTED:BEARER_TOKEN]" next'],
+    ['DemoSecret status=200', '[REDACTED:BEARER_TOKEN] status=200'],
+    ['DemoSecret  Content-Type: text/plain', '[REDACTED:BEARER_TOKEN]  Content-Type: text/plain'],
+    ['DemoSecret，继续', '[REDACTED:BEARER_TOKEN]，继续'],
+  ]) {
+    const result = redactSecrets('Authorization: Bearer ' + value);
+    assert.equal(result.text, 'Authorization: Bearer ' + expected);
+    assert.equal(redactSecrets(result.text).count, 0);
+  }
+  for (const safe of ['Authorization:\n## Next', 'Authorization:\n\n  Context', 'Authorization: Bearer\nDone']) {
+    assert.equal(redactSecrets(safe).text, safe);
+  }
+});
+
 test('explicit authorization headers are masked in short and JSON forms', () => {
   for (const scheme of ['Basic', 'Bearer', 'Token', 'ApiKey', 'Digest']) {
     const value = scheme === 'Digest' ? 'username="demo", response="DemoSecret"' : 'Ab12';

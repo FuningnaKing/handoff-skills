@@ -100,7 +100,7 @@ const SECRET_RULES = [
 
 // Match the key separately so a non-credential (e.g. "title:") never consumes
 // a credential later on the same line. Markdown allows the colon inside bold.
-const CREDENTIAL_PREFIX = /(?:^|(?<=[:：=])|(?<![\w.-])-|[，。；！？、（【“‘\s>*+`"'({[,])(?:\\?\*\\?\*)?(?:\\?["'`])?(api[ \t]+(?:key|密钥)|(?:[a-z0-9\u4e00-\u9fff.-]|\\?_)+)(?:\\?["'`”’])?(?:\\?\*\\?\*)?[ \t]*([:=：])(?:\\?\*\\?\*)?/gim;
+const CREDENTIAL_PREFIX = /(?:^|(?<=[:：=])|(?<![\w.-])-|[，。；！？、（【“‘\s>*+`"'({[,])(?:\\?\*\\?\*)?(?:\\?["'`])?(api[ \t]+(?:key|密钥)|(?:[a-z0-9\u4e00-\u9fff.-]|\\?_)+)(?:\\?["'`”’])?(?:\\?\*\\?\*)?[ \t]*([:=：])/gim;
 const CREDENTIAL_KEY = /(?:API_?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|(?:^|_)PASS|密码|密钥|令牌|口令)(?:$|_|\d|value$)/i;
 const METRIC_KEY = /^(?:max_?tokens?|tokens?_?(?:estimate|count|budget|limit|usage)|secrets?_?(?:found|fixed|redacted))$/i;
 const SAFE_VALUE = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:api[-_ ]?key|token|password|secret)>|\$\{[a-z_]\w*\}|(?:process\.env|os\.environ|os\.getenv|config|env|args|req|this)[.([][\w.'"\]()]+)$/i;
@@ -113,41 +113,65 @@ const BARE_VALUE = /[^\r\n]+/y;
 // section breaks and new assignments so a typo cannot eat the next section.
 const CONTINUATION = /(["'])(?:\\[^\r\n]|(?!\1)[^\\\r\n]|\r?\n(?![ \t]*(?:\r?\n|#|[a-z_]\w*[ \t]*=)))*\1/iy;
 
+const AUTHORIZATION = /authorization$/i;
+const AUTH_SCHEME = /^[ \t]*(Basic|Token|ApiKey|Bearer|Digest)(?:[ \t]+|$)/i;
+const AUTH_PLACEHOLDER = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>|\$\{[a-z_]\w*\})$/i;
+
 // Bound quoted headers and credentials to their string. Digest headers
 // in plain logs may instead continue onto comma-separated parameter lines.
 function redactAuthorizationHeaders(text, types) {
-  const header = /\bAuthorization["']?[ \t]*[:：][ \t]*/gi;
-  const scheme = /^[ \t]*(Basic|Token|ApiKey|Bearer|Digest)(?:[ \t]+|$)/i;
+  const header = /(\\?\*\\?\*)?\b(?:proxy[-_ ]?|x-)?Authorization["'\x60]?(?:\\?\*\\?\*)?[ \t]*[:：]\1[ \t]*/gi;
+  // A folded header must continue on an indented line, possibly in a Markdown quote.
+  const fold = /\r?\n(?:[ \t]*>)*[ \t]+(?=[^ \t\r\n#>])/y;
+  function afterFold(pos) {
+    fold.lastIndex = pos;
+    return fold.test(text) ? fold.lastIndex : pos;
+  }
   const parameter = /\r?\n[ \t]*(?:>[ \t]*)*(,[ \t]*)?[a-z][\w*-]*[ \t]*=[^\r\n]*/iy;
-  const placeholder = /^(?:\[REDACTED:[A-Z_]+\]|<(?:your[-_ ])?(?:token|credentials?|secret|api[-_ ]?key)>|\$\{[a-z_]\w*\})$/i;
   let count = 0;
   let cursor = 0;
   let result = '';
   for (let match; (match = header.exec(text));) {
-    const start = header.lastIndex;
+    const start = afterFold(header.lastIndex);
+    // An entire header can be quoted (curl -H), or only its value.
+    // Use the matching unescaped delimiter so subsequent flags survive.
+    QUOTED_VALUE.lastIndex = match.index - 1;
+    const arg = /["'\x60]/.test(text[match.index - 1]) && QUOTED_VALUE.exec(text);
+    const embedded = arg && arg[2].startsWith(match[0]) && arg[0].length === arg[2].length + 2;
     QUOTED_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
-    const quoted = QUOTED_VALUE.exec(text);
-    let line = quoted ? quoted[2] : BARE_VALUE.exec(text)?.[0];
-    // Also handle {"header":"Authorization: Digest username=\\"...\\""}.
-    let embedded = false;
-    if (!quoted && text[match.index - 1] === '"') {
-      QUOTED_VALUE.lastIndex = match.index - 1;
-      const field = QUOTED_VALUE.exec(text);
-      if (field && /^\s*[,}\]]/.test(text.slice(QUOTED_VALUE.lastIndex))) {
-        line = field[2].slice(match[0].length);
-        embedded = true;
-      }
+    const quoted = !embedded && QUOTED_VALUE.exec(text);
+    const line = embedded ? arg[2].slice(match[0].length) : quoted ? quoted[2] : BARE_VALUE.exec(text)?.[0];
+    if (!line) continue;
+    const prefix = AUTH_SCHEME.exec(line);
+    if (!prefix) {
+      const value = line.trimEnd();
+      if (!value || AUTH_PLACEHOLDER.test(value) || SAFE_VALUE.test(value)) continue;
+      const pos = start + (quoted ? 1 : 0);
+      result += text.slice(cursor, pos) + '[REDACTED:AUTH_CREDENTIAL]';
+      cursor = header.lastIndex = pos + value.length;
+      types.add('AUTH_HEADER_CREDENTIAL');
+      count++;
+      continue;
     }
-    const prefix = line && scheme.exec(line);
-    if (!prefix) continue;
     const digest = /^digest$/i.test(prefix[1]);
-    const valueStart = start + (quoted ? 1 : 0) + prefix[0].length;
+    let valueStart = start + (quoted ? 1 : 0) + prefix[0].length;
     let value = line.slice(prefix[0].length);
     if (!quoted && !embedded && !digest) {
+      if (!value) {
+        valueStart = afterFold(valueStart);
+        BARE_VALUE.lastIndex = valueStart;
+        value = BARE_VALUE.exec(text)?.[0] ?? '';
+      }
       QUOTED_VALUE.lastIndex = valueStart;
       const token = QUOTED_VALUE.exec(text);
-      if (token && placeholder.test(token[2].trim())) continue;
-      value = token?.[0] ?? value.match(/^[^\s"'\x60,;\)\\，。；！？]+/)?.[0] ?? '';
+      if (token) {
+        // Keep the delimiters so a later scan sees the same value boundary.
+        valueStart++;
+        value = token[2];
+      } else {
+        // Retain adjacent log fields, but mask multi-word credentials in full.
+        value = value.split(/["'\x60,;)\\，。；！？]|[ \t](?=[a-z][\w.-]*(?:=[^= \t]|:[ \t]))/i, 1)[0].trimEnd();
+      }
     }
     header.lastIndex = valueStart + value.length;
     if (!quoted && !embedded && digest) {
@@ -159,10 +183,10 @@ function redactAuthorizationHeaders(text, types) {
         header.lastIndex = parameter.lastIndex;
       }
     }
-    if (!value.trim() || placeholder.test(value.trim())) continue;
+    if (!value.trim() || AUTH_PLACEHOLDER.test(value.trim())) continue;
     const bearer = /^bearer$/i.test(prefix[1]);
     const marker = bearer ? '[REDACTED:BEARER_TOKEN]' : '[REDACTED:AUTH_CREDENTIAL]';
-    result += text.slice(cursor, start + (quoted ? 1 : 0)) + prefix[1] + ' ' + marker;
+    result += text.slice(cursor, valueStart) + (digest && !/\s$/.test(prefix[0]) ? ' ' : '') + marker;
     cursor = header.lastIndex;
     types.add(bearer ? 'BEARER_TOKEN' : 'AUTH_HEADER_CREDENTIAL');
     count++;
@@ -172,7 +196,7 @@ function redactAuthorizationHeaders(text, types) {
 
 function isCredentialKey(key) {
   const normalized = key.replaceAll('\\_', '_').replace(/[-. \t]+/g, '_');
-  return !METRIC_KEY.test(normalized) && CREDENTIAL_KEY.test(normalized);
+  return !METRIC_KEY.test(normalized) && CREDENTIAL_KEY.test(normalized.replace(/(密码|密钥|令牌|口令)(?:是|为|改为|设为|设置为)$/, '$1'));
 }
 
 function redactCredentials(text, types) {
@@ -180,13 +204,15 @@ function redactCredentials(text, types) {
   let count = auth.count;
   // Only consume a value for a credential key. Other parameters can
   // contain nested links with their own sensitive query or fragment.
-  const query = /[?&#](?:amp;)?([\w.-]+)=/g;
+  const query = /[?&#](?:amp;)?([\w.%+\u4e00-\u9fff-]+)=/g;
   const parameter = /[^\s&#"`<>，。；！？]+/y;
   let offset = 0;
   let masked = '';
   text = auth.text;
   for (let match; (match = query.exec(text));) {
-    if (!isCredentialKey(match[1])) continue;
+    // Decode only the key. URLSearchParams tolerates malformed escapes.
+    const key = new URLSearchParams(match[1] + '=').keys().next().value;
+    if (!isCredentialKey(key)) continue;
     let start = query.lastIndex;
     QUOTED_VALUE.lastIndex = parameter.lastIndex = start;
     const quoted = QUOTED_VALUE.exec(text);
@@ -207,6 +233,8 @@ function redactCredentials(text, types) {
     const separator = match[2];
     if (!isCredentialKey(key)) continue;
     let start = CREDENTIAL_PREFIX.lastIndex;
+    // Consume closing bold marks only after recognizing the sensitive key.
+    if (/\\?\*\\?\*/.test(match[0])) start += text.slice(start).match(/^(?:\\?\*\\?\*)/)?.[0].length ?? 0;
     while (text[start] === ' ' || text[start] === '\t') start++;
     QUOTED_VALUE.lastIndex = SMART_VALUE.lastIndex = BARE_VALUE.lastIndex = start;
     const quoted = QUOTED_VALUE.exec(text) ?? SMART_VALUE.exec(text);
@@ -275,75 +303,99 @@ function redactSecrets(input) {
     }
   }
 
-  // A multiline JSON credential may itself be an object or array. Match
-  // entire containers before hiding individual fields from the line scanner.
-  function maskContainers(input) {
-    const assignment = /(?:^|[\s{,])("(?:[^"\\\r\n]|\\.)*"|[\w.\u4e00-\u9fff-]+)\s*[:=：]\s*(?=[{[])/g;
-    let cursor = 0, output = '';
-    let ends;
-    for (let match; (match = assignment.exec(input));) {
-      let key = match[1];
-      if (key.startsWith('"')) {
-        try { key = JSON.parse(key); } catch { continue; }
+  // Match container boundaries and HAR-style header pairs in one pass.
+  // Name and value can appear in either order, but must be siblings.
+  function indexJson(source) {
+    const ends = new Map(), headers = new Map(), stack = [];
+    const tokens = /("(?:[^"\\\r\n]|\\.)*")(\s*:\s*)?|[{}[\]]/g;
+    const literal = /"(?:[^"\\\r\n]|\\.)*"/y;
+    for (let token; (token = tokens.exec(source));) {
+      if (token[1]) {
+        const parent = stack.at(-1);
+        if (!token[2] || !parent) continue;
+        let key;
+        try { key = JSON.parse(token[1]); } catch { continue; }
+        if (/^value$/i.test(key)) parent.values.push(tokens.lastIndex);
+        if (!/^(name|key)$/i.test(key)) continue;
+        literal.lastIndex = tokens.lastIndex;
+        const raw = literal.exec(source);
+        if (!raw) continue;
+        let name;
+        try { name = JSON.parse(raw[0]); } catch { continue; }
+        if (AUTHORIZATION.test(name) || isCredentialKey(name)) parent.name = name;
+      } else if (token[0] === '{' || token[0] === '[') {
+        stack.push({ start: token.index, values: [] });
+      } else if (stack.length) {
+        const parent = stack.pop();
+        ends.set(parent.start, tokens.lastIndex);
+        if (parent.name) for (const pos of parent.values) headers.set(pos, parent.name);
       }
-      if (!isCredentialKey(key)) continue;
-      const start = assignment.lastIndex;
-      if (input.startsWith('[REDACTED:', start)) continue;
-      // Index delimiters once, ignoring brackets inside JSON strings.
-      if (!ends) {
-        ends = new Map();
-        const stack = [];
-        for (const token of input.matchAll(/"(?:[^"\\\r\n]|\\.)*"|[{}[\]]/g)) {
-          if (token[0][0] === '"') continue;
-          if (token[0] === '{' || token[0] === '[') stack.push(token.index);
-          else if (stack.length) ends.set(stack.pop(), token.index + 1);
-        }
-      }
-      const end = ends.get(start);
-      if (!end) continue;
-      try { JSON.parse(input.slice(start, end)); } catch { continue; }
-      output += input.slice(cursor, start) + '"[REDACTED:SECRET]"';
-      cursor = assignment.lastIndex = end;
-      types.add('QUOTED_SECRET');
-      count++;
     }
-    return output + input.slice(cursor);
+    return { ends, headers };
   }
 
   // Scan JSON log fields separately, then scan the enclosing text with each
   // field represented by one opaque marker. An outer .env secret can contain
   // a whole JSON object, in which case its fields must disappear with it.
   function scanFields(input) {
-    const field = /([{[,]\s*)(?:("(?:[^"\\\r\n]|\\.)*")(\s*:\s*))?("(?:[^"\\\r\n]|\\.)*"|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}\]])/g;
+    // Ignore Markdown quote prefixes for parsing only. Keep offsets identical
+    // so every unchanged slice, including indentation and CRLF, stays intact.
+    const source = input.replace(/^[ \t]*(?:>[ \t]*)+/gm, s => ' '.repeat(s.length));
+    const { ends, headers } = indexJson(source);
+    const field = /([{[,]\s*)(?:("(?:[^"\\\r\n]|\\.)*")\s*:\s*)?("(?:[^"\\\r\n]|\\.)*"|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*[,}\]])|(?:^|[\s{,])("(?:[^"\\\r\n]|\\.)*"|[\w.\u4e00-\u9fff-]+)\s*[:=：]\s*(?=[{[])/g;
     const fields = [];
     let marker = '\0@';
     while (input.includes(marker)) marker += marker.slice(1);
-    const outer = input.replace(field, (match, lead, name = '', sep = '', raw) => {
-      let key, decoded;
-      try {
-        key = name && JSON.parse(name);
-        decoded = JSON.parse(raw);
-      } catch { return match; }
+    let cursor = 0, outer = '';
+    for (let match; (match = field.exec(source));) {
+      const [, lead, name, raw, containerKey] = match;
+      const start = field.lastIndex - (raw?.length ?? 0);
+      let key = headers.get(start) ?? containerKey ?? name ?? '';
+      if (key.startsWith('"')) {
+        try { key = JSON.parse(key); } catch { continue; }
+      }
+      const auth = AUTHORIZATION.test(key);
+      const sensitive = auth || isCredentialKey(key);
+      if (containerKey) {
+        if (!sensitive || source.startsWith('[REDACTED:', start)) continue;
+        const end = ends.get(start);
+        if (!end) continue;
+        try { JSON.parse(source.slice(start, end)); } catch { continue; }
+        outer += input.slice(cursor, start) + '"[REDACTED:SECRET]"';
+        cursor = field.lastIndex = end;
+        types.add('QUOTED_SECRET');
+        count++;
+        continue;
+      }
+
+      let decoded;
+      try { decoded = JSON.parse(raw); } catch { continue; }
       let value = raw;
-      if (isCredentialKey(key)) {
-        if (decoded != null && decoded !== '' && !SAFE_VALUE.test(String(decoded).trim())) {
-          value = '"[REDACTED:SECRET]"';
-          types.add('QUOTED_SECRET');
+      if (sensitive) {
+        // A JSON string has a known end. Mask the complete authorization
+        // value, including short tokens, custom schemes and trailing words.
+        const content = String(decoded ?? '').trim();
+        const scheme = auth && AUTH_SCHEME.exec(content);
+        const credential = scheme ? content.slice(scheme[0].length) : content;
+        if (credential && !SAFE_VALUE.test(credential) && !(auth && AUTH_PLACEHOLDER.test(credential))) {
+          const bearer = scheme && /^bearer$/i.test(scheme[1]);
+          const label = bearer ? 'BEARER_TOKEN' : auth ? 'AUTH_CREDENTIAL' : 'SECRET';
+          value = JSON.stringify((scheme ? scheme[1] + ' ' : '') + '[REDACTED:' + label + ']');
+          types.add(bearer ? 'BEARER_TOKEN' : auth ? 'AUTH_HEADER_CREDENTIAL' : 'QUOTED_SECRET');
           count++;
         }
       } else if (typeof decoded === 'string') {
-        const prefix = /authorization$/i.test(key) ? 'Authorization: ' : '';
-        // Log strings can contain escaped JSON or multiline assignments.
-        // Decode each layer before scanning so the surrounding array or
-        // object never becomes part of a bare credential value.
+        // Decode each layer of an escaped log message independently.
         const before = count;
-        const result = scanFields(maskContainers(prefix + decoded));
-        if (count !== before) value = JSON.stringify(result.slice(prefix.length));
+        const result = scanFields(decoded);
+        if (count !== before) value = JSON.stringify(result);
       }
-      const index = fields.push(name + sep + value) - 1;
-      return lead + marker + index + '\0';
-    });
-    const result = redactCredentials(outer, types);
+      const keyStart = match.index + lead.length;
+      const index = fields.push(input.slice(keyStart, start) + value) - 1;
+      outer += input.slice(cursor, keyStart) + marker + index + '\0';
+      cursor = field.lastIndex;
+    }
+    const result = redactCredentials(outer + input.slice(cursor), types);
     count += result.count;
     if (!fields.length) return result.text;
     return result.text.replace(new RegExp(marker + '(\\d+)\\0', 'g'), (_, i) => fields[i]);
@@ -358,7 +410,7 @@ function redactSecrets(input) {
       try { decoded = JSON.parse(parts[i].slice(6)); } catch { /* scan malformed input as ordinary text */ }
     }
     const before = count;
-    const result = scanFields(maskContainers(decoded ?? parts[i]));
+    const result = scanFields(decoded ?? parts[i]);
     if (count !== before) parts[i] = decoded === undefined ? result : 'title: ' + JSON.stringify(result);
   }
   return { text: parts.join(''), count, types: [...types] };
