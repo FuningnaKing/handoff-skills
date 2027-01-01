@@ -1,6 +1,7 @@
 # handoff-skills
 
 [![CI](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/handoff-skills?color=cb3837)](https://www.npmjs.com/package/handoff-skills)
 ![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-3c873a)
 ![零依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-0-006b54)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -10,11 +11,11 @@
 1. **现在的对话** → 说「**交接一下**」。AI 会把目标、进度、你的嘱咐、踩过的坑和下一步写进交接单，发给你文件链接或路径。
 2. **同一个项目的新对话** → 说「**请按上次的交接单继续**」。新 AI 会检查项目有没有变化，核对哪些要求和经验仍然适用。手头有多个任务时，告诉它要接哪一个。
 
-**[下载安装包 (Release)](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · [为什么用它](#为什么用-handoff-skills) · [试一次交接](#试一次交接) · [没额度怎么救场](#常见问题) · [卸载技能](#卸载技能) · [English](./README.md)
+**[下载安装包 (Release)](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · **[npm](https://www.npmjs.com/package/handoff-skills)** · [为什么用它](#为什么用-handoff-skills) · [试一次交接](#试一次交接) · [没额度怎么救场](#常见问题) · [卸载技能](#卸载技能) · [English](./README.md)
 
 ## 为什么用 handoff-skills？
 
-每个技能都自带零依赖的 Node.js 脚本（约 `80 KiB`），用于校验交接单和恢复本机聊天记录。
+每个技能都自带零依赖的 Node.js 脚本（约 `90 KiB`），用于校验交接单和恢复本机聊天记录。
 
 - **记住你的嘱咐** — 交接时保留本任务仍适用的偏好、限制和验收标准，注明适用范围和期限。接手时以你最新的要求为准，之前同意过一次发布，不代表下次也能发布。
 - **留住踩坑经验** — 即使问题已解决，也记下容易重现的条件、症状、处理办法和验证方法。临时绕过的办法会标明，试过却没用的方案另列原因。
@@ -32,8 +33,18 @@
 
 需要能打开本地项目、支持技能的 AI 编程客户端（如 Codex 或 Claude Code）。先启动它一次，方便安装器找到它。**只用网页版接收交接单？** 跳到[发给网页版 AI](#发给网页版-ai)，接收方不用安装。
 
+**最快方式：一行命令安装（macOS / Linux / Windows 终端均适用）**
+
+已有 [Node.js 18+](https://nodejs.org/zh-cn/download) 时，在任意终端粘贴回车即可安装或更新共享目录与已检测到的客户端（只想装到 Codex 可在末尾加 `--targets codex`，加 `--dry-run` 可先预览）：
+
+```bash
+npx handoff-skills install --global
+```
+
+**或使用安装包 ZIP（推荐给习惯图形界面的 Windows 新手，无需 `npm`）**
+
 1. **装好 Node.js**。从 [Node.js 官网](https://nodejs.org/zh-cn/download) 下载适合系统的 **LTS（长期支持版）**，按默认选项安装。已有 Node.js 18 或更高版本可跳过。
-2. **[下载 handoff-skills ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)**，解压整个压缩包。打开能同时看到 `install.cmd`、`bin` 和 `START-HERE.html` 的文件夹。双击 `START-HERE.html` 可离线查看图文指南。
+2. **[下载 Release 安装包 ZIP](https://github.com/FuningnaKing/handoff-skills/releases/latest)**，解压整个压缩包。打开能同时看到 `install.cmd`、`bin` 和 `START-HERE.html` 的文件夹。双击 `START-HERE.html` 可离线查看图文指南。
 3. **安装技能**。见下方对应系统。无需 Git，也不用运行 `npm install`。
 
 **Windows**

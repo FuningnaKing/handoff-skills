@@ -1,6 +1,7 @@
 # handoff-skills
 
 [![CI](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/FuningnaKing/handoff-skills/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/handoff-skills?color=cb3837)](https://www.npmjs.com/package/handoff-skills)
 ![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-3c873a)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-006b54)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -10,11 +11,11 @@ Start a new chat or switch coding agents without explaining your task all over a
 1. **Current chat** → “Save a handoff for this task.” The agent writes your goal, progress, instructions, pitfalls and next steps to a file and gives you a link or path.
 2. **New chat, same project** → “Please continue from the handoff.” The next agent checks for project changes and reviews which instructions and fixes still apply. If you have several tasks, name the one you want.
 
-**[Download Release](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · [Why handoff-skills?](#why-handoff-skills) · [Try it](#try-your-first-handoff) · [Out of quota?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
+**[Download Release](https://github.com/FuningnaKing/handoff-skills/releases/latest)** · **[npm](https://www.npmjs.com/package/handoff-skills)** · [Why handoff-skills?](#why-handoff-skills) · [Try it](#try-your-first-handoff) · [Out of quota?](#troubleshooting) · [Uninstall](#uninstall) · [中文新手指南](./README.zh-CN.md)
 
 ## Why handoff-skills?
 
-Each skill includes a zero-dependency Node.js script (about `80 KiB`) that checks handoffs and recovers local chats.
+Each skill includes a zero-dependency Node.js script (about `90 KiB`) that checks handoffs and recovers local chats.
 
 - **Keep your instructions in scope** — The note records relevant preferences, constraints and acceptance criteria, including when they apply. Your latest request takes precedence. A one-time approval to publish expires with that action.
 - **Remember what went wrong** — The note records triggers, symptoms, fixes and how to verify them, even for resolved issues that could recur. It flags temporary workarounds and lists failed approaches separately with reasons.
@@ -32,8 +33,18 @@ Each skill includes a zero-dependency Node.js script (about `80 KiB`) that check
 
 Open a coding app that supports local skills, such as Codex or Claude Code, at least once so the installer can find it. **Receiving a note in a web chat?** Skip to [sharing a file](#share-a-file-with-a-web-chat). The recipient needs no installation.
 
+**Fastest install (one command — macOS, Linux, or Windows terminal)**
+
+Requires [Node.js 18+](https://nodejs.org/en/download). Run this in any terminal to install or update the shared folder and all detected apps (append `--targets codex` for Codex alone, or `--dry-run` to preview):
+
+```bash
+npx handoff-skills install --global
+```
+
+**Or install from the ZIP (recommended for Windows GUI setup, no `npm` required)**
+
 1. **Install [Node.js LTS](https://nodejs.org/en/download)** using the default options. Skip this if you already have Node.js 18 or later.
-2. **[Download the ZIP](https://github.com/FuningnaKing/handoff-skills/archive/refs/heads/main.zip)** and extract the whole archive. Open the folder containing `install.cmd`, `bin` and `START-HERE.html` (an offline guide in Chinese).
+2. **[Download the Release ZIP](https://github.com/FuningnaKing/handoff-skills/releases/latest)** and extract the whole archive. Open the folder containing `install.cmd`, `bin` and `START-HERE.html` (an offline guide in Chinese).
 3. **Install the skills** for your system below. No Git or `npm install` required.
 
 **Windows**
